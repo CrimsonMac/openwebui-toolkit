@@ -11,7 +11,7 @@ Every extension is ONE Python file. It starts with a metadata docstring, then on
 """
 title: Short Name
 author: name
-version: 1.0.0
+version: 1.1.0
 description: One sentence on what it does.
 requirements: httpx, beautifulsoup4
 """
@@ -62,7 +62,9 @@ class Tools:
 
 ```python
 class Filter:
-    async def inlet(self, body: dict, __user__: dict = None) -> dict:   # before the model
+    async def inlet(self, body: dict, __user__: dict = None) -> dict:   # first request of a reply
+        return body
+    async def request(self, body: dict, __user__: dict = None) -> dict: # every request, tool rounds too (0.13+)
         return body
     async def stream(self, event: dict) -> dict:                         # each streamed chunk
         return event
@@ -72,6 +74,7 @@ class Filter:
 
 - `body["messages"]` is a list of `{"role", "content"}`. `content` is a string OR a list of parts (`{"type": "text"}`, `{"type": "image_url"}`). Handle both.
 - Always return `body`. Changes made in `inlet` reach the model but are not saved to the chat.
+- Open WebUI 0.13 and later run `inlet` only on the first request of a reply. Each tool-call round runs only `request`, and a filter without it is skipped. Anything that must hold during a tool loop (trimming, limits) goes in `request` too.
 - A `priority` valve sets the order between filters; lower runs first.
 
 ## Pipe

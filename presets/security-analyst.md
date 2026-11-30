@@ -8,7 +8,7 @@ Create it under Workspace → Models → New, pick the base model, and fill in t
 
 | What | Which |
 |---|---|
-| Tools | `sec_tools`, `web_inspector`, `calc_time`, `text_utils`, `web_reader`, `memory` |
+| Tools | `sec_tools`, `web_inspector`, `calc_time`, `text_utils`, `web_reader`, `memory`, `chat_history` |
 | Filters | `tool_coach`, `auto_memory`, `date_context`, `context_trim` |
 | Skills | `pentest-methodology`, `web-app-testing`, `website-analysis`, `privilege-escalation`, `ctf-solving`, `vulnerability-triage`, `incident-triage`, `security-reporting`, plus `log-triage`, `regex-builder`, `shell-scripting` |
 | Knowledge | the `security` and `reference` knowledge bases |

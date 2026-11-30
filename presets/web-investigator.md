@@ -6,7 +6,7 @@ A model setup for looking at websites: what a site runs on, why a request fails,
 
 | What | Which |
 |---|---|
-| Tools | `web_inspector`, `web_reader`, `text_utils`; `sec_tools` for security work |
+| Tools | `web_inspector`, `web_reader`, `text_utils`, `chat_history`; `sec_tools` for security work |
 | Filters | `tool_coach`, `context_trim`, `date_context` |
 | Skills | `website-analysis`, `research-with-sources`; `web-app-testing` for authorized tests |
 | Knowledge | the `reference` knowledge base (HTTP methods, status codes, headers) |
