@@ -1,7 +1,7 @@
 """
 title: PC Agent
 author: Crimson
-version: 1.4.0
+version: 1.4.1
 required_open_webui_version: 0.5.0
 description: A model entry that hands each message to a terminal coding agent running on your own computer (Claude Code pointed at a local model, for example) and streams back what it does - its replies, the commands it runs and their output. Each chat keeps its own agent session and working folder; pick the folder with /cd. Needs scripts/pc_agent_server.py running on that computer.
 """
@@ -38,7 +38,11 @@ def _label(step: int, summary: str, name: str, output: str, failed: bool) -> str
     status = ""
     if failed:
         code = EXIT.match(output or "")
-        status = f" (failed, exit {code.group(1)})" if code else " (failed)"
+        if code and not output[code.end():].strip():
+            # grep, pidof and test end with 1 and print nothing when they find nothing: an answer, not an error.
+            status = f" (exit {code.group(1)}, no output)"
+        else:
+            status = f" (failed, exit {code.group(1)})" if code else " (failed)"
     detail = " ".join(detail.split())
     if len(detail) > 140:
         detail = detail[:139] + "…"

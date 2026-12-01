@@ -294,7 +294,9 @@ def _auto_continue():
     ARGS.auto_continue = 20
 
     assert P._label(391, 'Bash: adb shell "ps -A | grep x" 2>&1', "Bash", "Exit code 1", True) == \
-        'Step 391 · Bash (failed, exit 1): adb shell "ps -A | grep x" 2>&1'
+        'Step 391 · Bash (exit 1, no output): adb shell "ps -A | grep x" 2>&1'
+    assert P._label(5, "Bash: git add x", "Bash", "Exit code 128\nfatal: pathspec 'x' did not match", True) == \
+        "Step 5 · Bash (failed, exit 128): git add x"
     assert P._label(3, "", "Glob", "", True) == "Step 3 · Glob (failed)"
     assert "‹" in P._label(4, "Bash: cat < in.txt", "Bash", "", False)
     for final, expect in [("All done: 11 files analysed.", None), ("Let me know if you need anything else.", None),
