@@ -55,6 +55,15 @@ FAKE.write_text(textwrap.dedent(f"""
         out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Found the files. Let me now run the analysis."}}]}}}})
         out({{"type": "result", "subtype": "success", "num_turns": 1, "duration_ms": 500, "session_id": "sess-1"}})
         sys.exit(0)
+    if behavior == "reject-forever":
+        out({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "q1", "name": "Bash", "input": {{"command": "adb devices"}}}}]}}}})
+        out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "q1", "is_error": True,
+            "content": "The user doesn't want to proceed with this tool use."}}]}}}})
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "I'll wait for approval."}}]}}}})
+        out({{"type": "result", "subtype": "success", "num_turns": 1, "duration_ms": 500, "session_id": "sess-1"}})
+        sys.exit(0)
+    if task == "slow":
+        time.sleep(1.5)
     if task == "hang":
         open({str(TMP / "hang.pid")!r}, "w").write(str(os.getpid()))
         time.sleep(60)
@@ -154,12 +163,13 @@ def test_task_streams_and_resumes_in_the_chosen_folder():
     text, statuses = asyncio.run(ask(pipe, "fix the bug", chat="c2", mode="full"))
     assert "Looking." in text and "Done: fix the bug" in text, text
     assert "<details>" in text and "file.txt" in text, "tool output shown in a collapsed section"
-    assert any("Running Bash: ls -la" in s for s in statuses), statuses
+    assert any("Step 1: Bash: ls -la" in s for s in statuses), statuses
     assert statuses[-1].startswith("Done"), statuses
     first = calls()[-1]
     assert first["cwd"] == str(WORK / "proj" / "src"), first
     assert "--resume" not in first["argv"]
     assert "--max-turns" not in first["argv"], "no step limit by default"
+    assert "AskUserQuestion" in first["argv"][first["argv"].index("--disallowedTools") + 1], "tools that wait for a person are off"
     mode = first["argv"][first["argv"].index("--permission-mode") + 1]
     assert mode == "acceptEdits", "full is capped to the server's max mode (edit)"
     asyncio.run(ask(pipe, "and now the tests", chat="c2"))
@@ -270,6 +280,12 @@ def _auto_continue():
     assert len(calls()) - before == 2 and "process ended without finishing" in text and "Done: " in text, text
     behavior.write_text("")
 
+    behavior.write_text("reject-forever")
+    before = len(calls())
+    text, _ = asyncio.run(ask(make_pipe(), "check devices", chat="c7"))
+    assert len(calls()) - before == 3 and "made no progress" in text, "rejected steps are not progress"
+    behavior.write_text("")
+
     ARGS.auto_continue = 0
     before = len(calls())
     asyncio.run(ask(make_pipe(), "announce", chat="c7"))
@@ -281,6 +297,18 @@ def _auto_continue():
                           ("Now launching the IL2CPP dump:", "announcing")]:
         why = S.continue_reason({"done": True, "subtype": "success", "last_text": final})
         assert (why is None) if expect is None else (expect in why), (final, why)
+
+
+def test_second_task_waits_its_turn_and_output_is_short():
+    async def both():
+        return await asyncio.gather(ask(make_pipe(), "slow", chat="c9"), ask(make_pipe(), "after", chat="c10"))
+
+    (first, _), (second, statuses) = asyncio.run(both())
+    assert "Done: slow" in first and "Done: after" in second, (first, second)
+    assert any("Queued" in s for s in statuses), statuses
+    assert not S.Handler.agent.procs, "finished agent processes are forgotten"
+    text, _ = asyncio.run(ask(make_pipe(tool_output_chars=3), "short", chat="c9"))
+    assert "fil\n[... 5 more characters on the PC]" in text, text
 
 
 def test_only_chat_messages_reach_the_pc_and_hints_are_stripped():

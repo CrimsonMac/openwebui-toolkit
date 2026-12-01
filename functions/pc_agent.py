@@ -1,7 +1,7 @@
 """
 title: PC Agent
 author: Crimson
-version: 1.2.0
+version: 1.3.0
 required_open_webui_version: 0.5.0
 description: A model entry that hands each message to a terminal coding agent running on your own computer (Claude Code pointed at a local model, for example) and streams back what it does - its replies, the commands it runs and their output. Each chat keeps its own agent session and working folder; pick the folder with /cd. Needs scripts/pc_agent_server.py running on that computer.
 """
@@ -44,6 +44,9 @@ class Pipe:
         default_folder: str = Field("", description="Folder a new chat starts in. Empty = the server's first allowed folder.")
         max_turns: int = Field(0, description="Most agent steps per message; 0 = no limit.")
         show_tool_output: bool = Field(True, description="Show each command and its output in a collapsed section.")
+        tool_output_chars: int = Field(
+            600, description="How much of each command's output the chat shows. Long overnight tasks run hundreds of commands; keep it short."
+        )
         connect_timeout: int = Field(15, description="Seconds to wait for the server to answer.")
 
     class UserValves(BaseModel):
@@ -130,6 +133,7 @@ class Pipe:
         threading.Thread(target=self._stream, args=(payload, queue, loop, holder), daemon=True).start()
         await status("Sending the task to the PC...")
         wrote_text = False
+        steps = 0
         try:
             while True:
                 event = await queue.get()
@@ -144,12 +148,17 @@ class Pipe:
                     yield ("\n\n" if wrote_text else "") + event.get("text", "")
                     wrote_text = True
                 elif kind == "tool_start":
-                    await status(f"Running {event.get('summary') or event.get('name')}")
+                    steps += 1
+                    await status(f"Step {steps}: {event.get('summary') or event.get('name')}")
                 elif kind == "tool_end" and self.valves.show_tool_output:
                     label = event.get("name") or "tool"
                     if event.get("is_error"):
                         label += " (failed)"
-                    yield f"\n\n<details>\n<summary>{label}</summary>\n\n{_fence(event.get('output', ''))}\n\n</details>\n"
+                    output = event.get("output", "") or ""
+                    limit = max(self.valves.tool_output_chars, 0)
+                    if len(output) > limit:
+                        output = output[:limit].rstrip() + f"\n[... {len(output) - limit} more characters on the PC]"
+                    yield f"\n\n<details>\n<summary>{label}</summary>\n\n{_fence(output)}\n\n</details>\n"
                 elif kind == "error":
                     yield ("\n\n" if wrote_text else "") + f"**{event.get('text', 'Error')}**"
                     wrote_text = True

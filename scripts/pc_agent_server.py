@@ -49,12 +49,15 @@ HELP = (
 
 
 # Tool results that mean the permission mode refused a step; nobody is there to approve it.
-BLOCKED = ("requires approval", "was blocked", "haven't granted", "permission to use")
+BLOCKED = ("requires approval", "was blocked", "haven't granted", "permission to use", "doesn't want to proceed")
+# Tools that wait for a person; in an unattended run they only get rejected and stall the agent.
+NO_HUMAN_TOOLS = "AskUserQuestion EnterPlanMode ExitPlanMode"
 
 
 # Auto-continue: small models often end a reply by announcing the next step instead of taking it.
 CONTINUE_PROMPT = (
-    "Continue the task. Do the next step now with a tool call; do not describe it first. "
+    "Continue the task. If PROGRESS.md exists in the working folder, read it first to see what is done and what is next. "
+    "Do the next step now with a tool call; do not describe it first. "
     "If the whole task is finished, reply with a short final report instead."
 )
 ANNOUNCE = re.compile(
@@ -144,6 +147,7 @@ class Agent:
         self.roots = [Path(os.path.expanduser(r)).resolve() for r in (args.root or ["~"])]
         self.state = State(os.path.expanduser(args.state))
         self.busy = threading.Lock()
+        self.procs = set()  # running agent processes, ended when the server stops
 
     # --- folders -------------------------------------------------------------
     def resolve(self, raw, base=None):
@@ -253,22 +257,28 @@ class Agent:
         mode = mode if mode in MODES else "edit"
         if ORDER.index(mode) > ORDER.index(self.args.max_mode):
             mode = self.args.max_mode
-        if not self.busy.acquire(blocking=False):
-            emit({"type": "error", "text": "The agent is already working on another task. Try again when it is done."})
-            return
+        queued = False
+        while not self.busy.acquire(timeout=self.ping_seconds):
+            # One task at a time; later ones wait their turn instead of being refused.
+            if not queued:
+                emit({"type": "status", "text": "Queued: another task is running; this one starts when it ends"})
+                queued = True
+            if not emit({"type": "ping"}):
+                return  # the chat stopped waiting
         try:
             gate = self.memory_gate()
             if gate:
                 emit({"type": "error", "text": gate})
                 return
             emit({"type": "status", "text": f"Working in {folder} ({mode})", "folder": str(folder), "mode": mode})
-            prompt, auto, stalls, seconds, info = message, 0, 0, 0, {}
+            prompt, auto, stalls, crashes, seconds, info = message, 0, 0, 0, 0, {}
             while True:
                 session = self.state.get(chat_id).get("session_id")
                 argv = list(self.args.command) + [
                     "-p", prompt,
                     "--output-format", "stream-json", "--verbose",
                     "--permission-mode", MODES[mode],
+                    "--disallowedTools", NO_HUMAN_TOOLS,
                 ]
                 if int(max_turns or 0) > 0:
                     argv += ["--max-turns", str(int(max_turns))]  # 0 or missing = no step limit
@@ -282,8 +292,8 @@ class Agent:
                 why = continue_reason(info)
                 if not why or self.args.auto_continue <= 0:
                     break
-                # An automatic continue that ran no tool made no progress; two of those in a row end it.
-                stalls = stalls + 1 if auto and info.get("done") and not info.get("tools") else 0
+                # An automatic continue without one successful tool step made no progress; two in a row end it.
+                stalls = stalls + 1 if auto and info.get("done") and not info.get("ok_tools") else 0
                 if stalls >= 2:
                     emit({"type": "text", "text": "_Not continuing: the last two automatic continues made no progress._"})
                     break
@@ -293,8 +303,12 @@ class Agent:
                 auto += 1
                 emit({"type": "text", "text": f"_Auto-continue {auto}: {why}._"})
                 emit({"type": "status", "text": f"Auto-continue {auto}"})
-                if not info.get("done"):
-                    time.sleep(self.retry_seconds)  # a crash or a backend hiccup: give it a moment
+                if info.get("done"):
+                    crashes = 0
+                else:
+                    # A crash or a backend hiccup (Ollama restarting, the model reloading): wait longer each time.
+                    crashes += 1
+                    time.sleep(min(self.retry_seconds * 2 ** (crashes - 1), self.retry_seconds * 20))
                 prompt = CONTINUE_PROMPT
             if info.get("done"):
                 emit({"type": "done", "subtype": info.get("subtype"), "turns": info.get("turns"), "seconds": seconds})
@@ -308,6 +322,7 @@ class Agent:
         env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
         proc = subprocess.Popen(argv, cwd=str(folder), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True, env=env)
+        self.procs.add(proc)
         stop = threading.Event()
         reason = []
 
@@ -333,7 +348,7 @@ class Agent:
 
         threading.Thread(target=watch, daemon=True).start()
         names, done, blocked = {}, False, 0
-        info = {"done": False, "tools": 0, "last_text": ""}
+        info = {"done": False, "tools": 0, "ok_tools": 0, "last_text": ""}
         try:
             for line in proc.stdout:
                 try:
@@ -366,6 +381,8 @@ class Agent:
                                 content = "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
                             if block.get("is_error") and any(m in str(content) for m in BLOCKED):
                                 blocked += 1
+                            elif not block.get("is_error"):
+                                info["ok_tools"] += 1
                             if not emit({"type": "tool_end", "id": block.get("tool_use_id"),
                                          "name": names.get(block.get("tool_use_id"), ""),
                                          "output": clip(content, 2000), "is_error": bool(block.get("is_error"))}):
@@ -391,6 +408,7 @@ class Agent:
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid, signal.SIGKILL)
             stderr = (proc.stderr.read() or "").strip() if proc.stderr else ""
+            self.procs.discard(proc)
         if reason and reason[0] != "finished":
             info["stopped"] = reason[0]
         lines = [l for l in stderr.splitlines() if "unrecognized_model" not in l]
@@ -494,6 +512,17 @@ def main(argv=None):
     if len(token) < 16:
         sys.exit("The token must be at least 16 characters.")
     Handler.agent, Handler.token = Agent(args), token
+    def shutdown(signum, frame):
+        # Stopping or restarting the server ends its agents too, so none keeps working unseen in a session
+        # that a later task would resume at the same time.
+        for proc in list(Handler.agent.procs):
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, shutdown)
     server = http.server.ThreadingHTTPServer((args.host, args.port), Handler)
     server.daemon_threads = True
     roots = ", ".join(str(r) for r in Handler.agent.roots)
