@@ -1,7 +1,7 @@
 """
 title: PC Agent
 author: Crimson
-version: 1.4.1
+version: 1.5.0
 required_open_webui_version: 0.5.0
 description: A model entry that hands each message to a terminal coding agent running on your own computer (Claude Code pointed at a local model, for example) and streams back what it does - its replies, the commands it runs and their output. Each chat keeps its own agent session and working folder; pick the folder with /cd. Needs scripts/pc_agent_server.py running on that computer.
 """
@@ -170,11 +170,11 @@ class Pipe:
                     yield ("\n\n" if wrote_text else "") + event.get("text", "")
                     wrote_text = True
                 elif kind == "tool_start":
-                    steps += 1
+                    steps = event.get("step") or steps + 1  # the server counts across replies that follow one task
                     started[event.get("id")] = (steps, event.get("summary") or "")
                     await status(f"Step {steps}: {event.get('summary') or event.get('name')}")
                 elif kind == "tool_end" and self.valves.show_tool_output:
-                    step, summary = started.pop(event.get("id"), (steps, ""))
+                    step, summary = started.pop(event.get("id"), (event.get("step") or steps, event.get("summary") or ""))
                     output = event.get("output", "") or ""
                     label = _label(step, summary, event.get("name") or "", output, bool(event.get("is_error")))
                     limit = max(self.valves.tool_output_chars, 0)

@@ -20,7 +20,12 @@ Options worth knowing:
 
 Chat commands, handled here without the agent:
   /help, /where, /cd PATH, /ls [PATH], /new (fresh session, same folder), /status,
-  /mode [read-only|edit|full] (this chat's permission mode, capped by --max-mode)
+  /mode [read-only|edit|full] (this chat's permission mode, capped by --max-mode),
+  /stop (end the running task now)
+
+Messages sent while a task runs (Open WebUI's message queue setting off) reach the agent after its current
+step, through a hook. "pause", "wait" or "stop" makes it wrap up: finish the step, stop what it started, update
+PROGRESS.md, commit and report. /stop (like the stop button) ends it at once.
 """
 
 import argparse
@@ -43,7 +48,7 @@ ORDER = ["read-only", "edit", "full"]
 HELP = (
     "Commands: `/where` shows the folder, `/cd PATH` changes it, `/ls [PATH]` lists folders, "
     "`/new` starts a fresh agent session, `/mode read-only|edit|full` sets what the agent may do in this chat, "
-    "`/status` shows memory and model state. "
+    "`/status` shows memory and model state, `/stop` ends the running task. "
     "Anything else is a task for the agent."
 )
 
@@ -65,6 +70,52 @@ ANNOUNCE = re.compile(
     r"launching|starting|proceeding|moving on)\b"
 )
 NOT_ANNOUNCE = re.compile(r"\b(let me know|if you|would you like|do you want|should i|anything else)\b")
+
+# Messages sent to a chat while its task runs go to an inbox file. A PostToolUse hook in the agent reads it
+# after each step and hands the text to the model, the way a person types into a running Claude Code.
+# "pause ...", "wait ...", "hold on ..." pause; "stop" only on its own ("stop now"), so "stop using grep" is an instruction.
+PAUSE = re.compile(r"^\W*((pause|wait|hold on|halt)\b|stop(\s+(it|now|please|for now|here|there))*\W*$)", re.IGNORECASE)
+
+
+WRAP_UP = (
+    "They want you to pause. Wrap up calmly, without starting new work: let the current step finish or stop it safely, "
+    "stop any background processes you started (servers, watchers, frida and the like), "
+    "update PROGRESS.md with what is done, the exact state and the next step, and commit if this is a git repository. "
+    "Then end with a short report: where you stopped, what is half-done, and how to resume."
+)
+
+
+def inbox_note(messages, after_last_step=False):
+    listed = "\n".join(f"- {m}" for m in messages)
+    intro = "The user sent this while you were working" + (" (it arrived after your last step)" if after_last_step else "")
+    if any(PAUSE.match(m) for m in messages):
+        return f"{intro}:\n{listed}\n{WRAP_UP}"
+    return f"{intro}:\n{listed}\nRead it now and follow it before you go on. Say in one line how you are taking it into account."
+
+
+def read_inbox(folder):
+    """Takes the waiting messages: one file each, renamed into place whole, removed by whoever reads it first."""
+    messages = []
+    for f in sorted(Path(folder).glob("*.json")):
+        try:
+            text = json.loads(f.read_text())["text"]
+            f.unlink()
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        messages.append(str(text))
+    return messages
+
+
+def inbox_hook(path):
+    """Run by the agent after every tool call (see Agent.hook_settings)."""
+    try:
+        event = json.load(sys.stdin).get("hook_event_name") or "PostToolUse"
+    except (ValueError, AttributeError):
+        event = "PostToolUse"
+    messages = read_inbox(path)
+    if messages:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": inbox_note(messages)}}))
+    return 0
 
 
 def continue_reason(info):
@@ -138,9 +189,82 @@ class State:
             return entry
 
 
+class Run:
+    """One message's task while it runs: where its output goes, and what the user sends meanwhile.
+
+    Sending a message in Open WebUI while a reply streams (with its message queue off) ends that reply's
+    connection and opens a new one. The task keeps running for a short grace period; if the same chat sends a
+    message in that time, the message goes to the agent's inbox and the new reply shows the rest of the task.
+    """
+
+    def __init__(self, chat_id, emit, inbox):
+        self.chat_id, self.inbox = chat_id, Path(inbox)
+        self.lock = threading.Lock()
+        self.listener, self.detached = emit, None
+        self.pending = []  # sent, not yet picked up by the hook
+        self.steps = 0
+        self.paused = False
+        self.halted = False  # /stop: no further agent process for this message
+        self.after_pause = 0  # steps the agent started after it was asked to pause
+        self.stop = None  # set while an agent process runs: ends it
+        self.finished = threading.Event()
+
+    def emit(self, event):
+        """Sends to whoever follows the task now. A dropped chat starts the grace period instead of a stop."""
+        with self.lock:
+            listener = self.listener
+        if listener is not None and not listener(event):
+            with self.lock:
+                if self.listener is listener:
+                    self.listener, self.detached = None, time.monotonic()
+        return True
+
+    def attach(self, emit):
+        with self.lock:
+            self.listener, self.detached = emit, None
+
+    def follows(self, emit):
+        with self.lock:
+            return self.listener is emit
+
+    def gone_for(self):
+        with self.lock:
+            return 0 if self.detached is None else time.monotonic() - self.detached
+
+    def send(self, text):
+        with self.lock:
+            self.inbox.mkdir(parents=True, exist_ok=True)
+            name = self.inbox / f"{time.time_ns()}.json"
+            tmp = self.inbox / f".{name.name}.tmp"
+            tmp.write_text(json.dumps({"text": text}))
+            os.replace(tmp, name)
+            self.pending.append((name, text))
+
+    def delivered(self):
+        """Messages the hook has handed to the agent since the last check."""
+        with self.lock:
+            done = [text for name, text in self.pending if not name.exists()]
+            self.pending = [(name, text) for name, text in self.pending if name.exists()]
+            return done
+
+    def undelivered(self):
+        with self.lock:
+            self.pending = []
+            return read_inbox(self.inbox)
+
+    def clear(self):
+        read_inbox(self.inbox)
+        try:
+            self.inbox.rmdir()
+        except OSError:
+            pass
+
+
 class Agent:
     ping_seconds = 5  # how often a running task checks memory and whether the chat is still listening
     retry_seconds = 30  # pause before continuing after the agent process ended without a result
+    grace_seconds = 10  # how long a task outlives its chat connection, waiting for a message sent mid-run
+    pause_steps = 30  # a pause lets the agent wrap up; only one that keeps working past this many steps is stopped
 
     def __init__(self, args):
         self.args = args
@@ -148,6 +272,37 @@ class Agent:
         self.state = State(os.path.expanduser(args.state))
         self.busy = threading.Lock()
         self.procs = set()  # running agent processes, ended when the server stops
+        self.runs = {}  # chat id -> Run, while that chat's task runs
+        self.inbox_dir = Path(os.path.expanduser(args.state)).parent / "inbox"
+
+    def hook_settings(self, inbox):
+        hook = shlex.join([sys.executable, "-I", os.path.abspath(__file__), "--inbox-hook", str(inbox)])
+        return json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook}]}]}})
+
+    def join(self, run, message, default_folder, emit):
+        """A message for a chat whose task is running: pass it on, then follow the task in this reply."""
+        word = message.split()[0].lower() if message.split() else ""
+        if word == "/stop":
+            run.halted = True
+            if run.stop:
+                run.stop("stopped from the chat with /stop")
+            emit({"type": "text", "text": "Stopping the running task. Send `continue` later to pick it up again."})
+            emit({"type": "done", "subtype": "command"})
+            return
+        if word in ("/cd", "/new"):
+            emit({"type": "text", "text": f"A task is running in this chat. Send `/stop` first, then `{word}`."})
+        elif message.startswith("/"):
+            emit({"type": "text", "text": self.command(run.chat_id, message, default_folder) or HELP})
+        else:
+            run.send(message)
+            how = ("wrap up after its current step: save its progress, stop what it started and report where it stopped"
+                   if PAUSE.match(message) else "read this after its current step")
+            emit({"type": "text", "text": f"_Sent to the running task (at step {run.steps}); the agent will {how}._"})
+        run.attach(emit)
+        emit({"type": "status", "text": f"Following the running task (step {run.steps})"})
+        while not run.finished.wait(self.ping_seconds):
+            if not run.follows(emit):
+                return  # a newer message took over, or this chat went away too
 
     # --- folders -------------------------------------------------------------
     def resolve(self, raw, base=None):
@@ -265,6 +420,11 @@ class Agent:
                 queued = True
             if not emit({"type": "ping"}):
                 return  # the chat stopped waiting
+        safe = re.sub(r"[^A-Za-z0-9_-]", "_", chat_id)[:80]
+        run = Run(chat_id, emit, self.inbox_dir / safe)
+        run.clear()  # nothing left over from an earlier task
+        self.runs[chat_id] = run
+        emit = run.emit
         try:
             gate = self.memory_gate()
             if gate:
@@ -273,22 +433,43 @@ class Agent:
             emit({"type": "status", "text": f"Working in {folder} ({mode})", "folder": str(folder), "mode": mode})
             prompt, auto, stalls, crashes, seconds, info = message, 0, 0, 0, 0, {}
             while True:
+                if run.halted:
+                    emit({"type": "error", "text": "Task stopped: stopped from the chat with /stop."})
+                    return
                 session = self.state.get(chat_id).get("session_id")
                 argv = list(self.args.command) + [
                     "-p", prompt,
                     "--output-format", "stream-json", "--verbose",
                     "--permission-mode", MODES[mode],
                     "--disallowedTools", NO_HUMAN_TOOLS,
+                    "--settings", self.hook_settings(run.inbox),
                 ]
                 if int(max_turns or 0) > 0:
                     argv += ["--max-turns", str(int(max_turns))]  # 0 or missing = no step limit
                 if session:
                     argv += ["--resume", session]
-                info = self._stream(argv, folder, chat_id, emit, mode)
+                info = self._stream(argv, folder, chat_id, run, mode)
                 seconds += info.get("seconds") or 0
-                if info.get("stopped"):
+                if info.get("stopped") and not run.paused:
                     emit({"type": "error", "text": f"Task stopped: {info['stopped']}."})
                     return
+                late = run.undelivered()  # sent after the agent's last step
+                if late and any(PAUSE.match(m) for m in late) and not run.paused:
+                    # The agent never saw the pause: give it one turn to wrap up and document.
+                    run.paused = True
+                    emit({"type": "text", "text": "_Asking the agent to wrap up and document where it stopped._"})
+                    emit({"type": "status", "text": "Wrapping up"})
+                    prompt = inbox_note(late, after_last_step=True)
+                    continue
+                if run.paused:
+                    emit({"type": "text", "text": "_Paused. Send `continue` to pick it up again._"})
+                    info["done"] = True
+                    break
+                if late:
+                    emit({"type": "text", "text": "_Passing on the message you sent while it worked._"})
+                    emit({"type": "status", "text": "Passing on your message"})
+                    prompt, stalls = "\n\n".join(late), 0
+                    continue
                 why = continue_reason(info)
                 if not why or self.args.auto_continue <= 0:
                     break
@@ -316,9 +497,13 @@ class Agent:
                 tail = info.get("stderr") or ""
                 emit({"type": "error", "text": "The agent ended without a result." + (f"\n{tail}" if tail else "")})
         finally:
+            self.runs.pop(chat_id, None)
+            run.clear()
+            run.finished.set()
             self.busy.release()
 
-    def _stream(self, argv, folder, chat_id, emit, mode="edit"):
+    def _stream(self, argv, folder, chat_id, run, mode="edit"):
+        emit = run.emit
         env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
         proc = subprocess.Popen(argv, cwd=str(folder), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True, env=env)
@@ -336,18 +521,21 @@ class Agent:
                     pass
 
         def watch():
-            # Keeps the connection alive (a dropped client means the user pressed stop) and guards memory.
+            # Keeps the connection alive and guards memory. A chat that went away and did not come back with a
+            # message within the grace period means the user pressed stop.
             while proc.poll() is None and not stop.is_set():
                 time.sleep(self.ping_seconds)
                 if self.args.min_avail_mb > 0 and 0 <= mem_available_mb() < self.args.min_avail_mb:
                     kill(f"free RAM fell below {self.args.min_avail_mb} MB")
                     break
-                if not emit({"type": "ping"}):
+                emit({"type": "ping"})
+                if run.gone_for() > self.grace_seconds:
                     kill("the chat stopped the task")
                     break
 
+        run.stop = kill
         threading.Thread(target=watch, daemon=True).start()
-        names, done, blocked = {}, False, 0
+        names, steps, done, blocked = {}, {}, False, 0
         info = {"done": False, "tools": 0, "ok_tools": 0, "last_text": ""}
         try:
             for line in proc.stdout:
@@ -362,17 +550,19 @@ class Agent:
                     for block in (event.get("message") or {}).get("content") or []:
                         if block.get("type") == "text" and block.get("text", "").strip():
                             info["last_text"] = block["text"]
-                            ok = emit({"type": "text", "text": block["text"]})
+                            emit({"type": "text", "text": block["text"]})
                         elif block.get("type") == "tool_use":
                             info["tools"] += 1
                             info["last_text"] = ""
-                            names[block.get("id")] = block.get("name")
-                            ok = emit({"type": "tool_start", "id": block.get("id"), "name": block.get("name"),
-                                       "summary": tool_summary(block.get("name"), block.get("input"))})
-                        else:
-                            continue
-                        if not ok:
-                            kill("the chat stopped the task")
+                            run.steps += 1
+                            summary = tool_summary(block.get("name"), block.get("input"))
+                            names[block.get("id")], steps[block.get("id")] = (block.get("name"), summary), run.steps
+                            emit({"type": "tool_start", "id": block.get("id"), "name": block.get("name"), "step": run.steps,
+                                  "summary": summary})
+                            if run.paused:
+                                run.after_pause += 1
+                                if run.after_pause > self.pause_steps:
+                                    kill("paused")  # asked to pause, but it kept going
                 elif kind == "user":
                     for block in (event.get("message") or {}).get("content") or []:
                         if isinstance(block, dict) and block.get("type") == "tool_result":
@@ -383,10 +573,16 @@ class Agent:
                                 blocked += 1
                             elif not block.get("is_error"):
                                 info["ok_tools"] += 1
-                            if not emit({"type": "tool_end", "id": block.get("tool_use_id"),
-                                         "name": names.get(block.get("tool_use_id"), ""),
-                                         "output": clip(content, 2000), "is_error": bool(block.get("is_error"))}):
-                                kill("the chat stopped the task")
+                            emit({"type": "tool_end", "id": block.get("tool_use_id"),
+                                  "name": names.get(block.get("tool_use_id"), ("", ""))[0],
+                                  "summary": names.get(block.get("tool_use_id"), ("", ""))[1], "step": steps.get(block.get("tool_use_id")),
+                                  "output": clip(content, 2000), "is_error": bool(block.get("is_error"))})
+                    got = run.delivered()
+                    if got:
+                        quoted = "; ".join(" ".join(m.split())[:120] for m in got)
+                        emit({"type": "text", "text": f"_The agent got your message: {quoted}_"})
+                        if any(PAUSE.match(m) for m in got):
+                            run.paused, run.after_pause = True, 0
                 elif kind == "result":
                     done = True
                     if blocked and mode != "full":
@@ -481,6 +677,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not message:
             emit({"type": "error", "text": "Empty message."})
             return
+        run = self.agent.runs.get(chat_id)
+        if run is not None:
+            self.agent.join(run, message, default_folder, emit)
+            return
+        if message.split()[0].lower() == "/stop":
+            emit({"type": "text", "text": "Nothing is running in this chat."})
+            emit({"type": "done", "subtype": "command"})
+            return
         if message.startswith("/"):
             reply = self.agent.command(chat_id, message, default_folder)
             if reply is not None:
@@ -491,6 +695,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["--inbox-hook"] and len(argv) == 2:
+        return inbox_hook(argv[1])
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8765)
@@ -531,4 +738,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

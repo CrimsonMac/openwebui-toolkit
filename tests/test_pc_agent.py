@@ -31,6 +31,7 @@ S = load("scripts/pc_agent_server.py", "pc_agent_server")
 P = load("functions/pc_agent.py", "pc_agent")
 S.Agent.ping_seconds = 0.2
 S.Agent.retry_seconds = 0.1
+S.Agent.grace_seconds = 1
 
 TMP = Path(tempfile.mkdtemp())
 WORK = TMP / "work"
@@ -61,6 +62,28 @@ FAKE.write_text(textwrap.dedent(f"""
             "content": "The user doesn't want to proceed with this tool use."}}]}}}})
         out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "I'll wait for approval."}}]}}}})
         out({{"type": "result", "subtype": "success", "num_turns": 1, "duration_ms": 500, "session_id": "sess-1"}})
+        sys.exit(0)
+    if task.startswith("listen"):
+        # Waits for a message sent mid-run, then runs the --settings hook the way Claude Code does after a tool.
+        import shlex, subprocess
+        settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+        hook = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        inbox = shlex.split(hook)[-1]
+        out({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "w1", "name": "Bash", "input": {{"command": "sleep 2"}}}}]}}}})
+        for _ in range(100):
+            if os.path.isdir(inbox) and any(n.endswith(".json") for n in os.listdir(inbox)):
+                break
+            time.sleep(0.05)
+        heard = ""
+        if task == "listen":
+            r = subprocess.run(shlex.split(hook), input=json.dumps({{"hook_event_name": "PostToolUse"}}), capture_output=True, text=True)
+            heard = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] if r.stdout.strip() else ""
+        out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "w1", "content": "slept"}}]}}}})
+        if "pause" in heard:
+            out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Paused after the sleep."}}]}}}})
+        else:
+            out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Heard: " + heard.splitlines()[1] if heard else "Done without news."}}]}}}})
+        out({{"type": "result", "subtype": "success", "num_turns": 2, "duration_ms": 500, "session_id": "sess-1"}})
         sys.exit(0)
     if task == "slow":
         time.sleep(1.5)
@@ -308,7 +331,11 @@ def _auto_continue():
 
 def test_second_task_waits_its_turn_and_output_is_short():
     async def both():
-        return await asyncio.gather(ask(make_pipe(), "slow", chat="c9"), ask(make_pipe(), "after", chat="c10"))
+        async def later():
+            await asyncio.sleep(0.4)  # the slow task holds the agent by then
+            return await ask(make_pipe(), "after", chat="c10")
+
+        return await asyncio.gather(ask(make_pipe(), "slow", chat="c9"), later())
 
     (first, _), (second, statuses) = asyncio.run(both())
     assert "Done: slow" in first and "Done: after" in second, (first, second)
@@ -335,6 +362,82 @@ def test_only_chat_messages_reach_the_pc_and_hints_are_stripped():
     text, _ = asyncio.run(ask(make_pipe(), hinted, chat="c5"))
     task = calls()[-1]["argv"][calls()[-1]["argv"].index("-p") + 1]
     assert task == "fix the tests", task
+
+
+def interrupt_with(task, chat, message):
+    """Starts a task, drops its reply the way Open WebUI does when a message is sent mid-run, then sends it."""
+    async def go():
+        statuses = []
+
+        async def emitter(event):
+            statuses.append(event["data"]["description"])
+
+        pipe = make_pipe()
+        gen = pipe.pipe({"messages": [{"role": "user", "content": task}]}, __user__={"id": "u", "valves": pipe.UserValves()},
+                        __metadata__={"chat_id": chat}, __event_emitter__=emitter)
+
+        async def consume():
+            async for _ in gen:
+                pass
+
+        reply = asyncio.ensure_future(consume())
+        while not any("Working in" in s for s in statuses):
+            await asyncio.sleep(0.02)
+        reply.cancel()  # what Open WebUI does to the streaming reply when a message is sent mid-run
+        try:
+            await reply
+        except asyncio.CancelledError:
+            pass
+        return await ask(make_pipe(), message, chat=chat)
+    return asyncio.run(go())
+
+
+def test_messages_sent_mid_run_reach_the_agent():
+    before = len(calls())
+    text, statuses = interrupt_with("listen", "c11", "also check the logs")
+    assert "Sent to the running task" in text and "The agent got your message: also check the logs" in text, text
+    assert "Heard: - also check the logs" in text, "the hook handed the message to the agent"
+    assert "Step 1 · Bash: sleep 2" in text, "the new reply keeps the step number and command"
+    assert statuses[-1].startswith("Done"), statuses
+    assert len(calls()) - before == 1, "the message joined the running task; nothing restarted"
+    assert not S.Handler.agent.runs and not S.Handler.agent.busy.locked()
+
+    text, _ = interrupt_with("listen", "c11", "pause please")
+    assert "wrap up after its current step" in text and "Paused after the sleep." in text and "_Paused." in text, text
+    assert "Auto-continue" not in text, "a pause is not continued automatically"
+
+    before = len(calls())
+    text, _ = interrupt_with("listen-late", "c11", "and write a summary")
+    runs = calls()[before:]
+    assert len(runs) == 2 and runs[1]["argv"][runs[1]["argv"].index("-p") + 1] == "and write a summary", runs
+    assert "Passing on the message" in text, text
+
+    before = len(calls())
+    text, _ = interrupt_with("listen-late", "c11", "pause")
+    runs = calls()[before:]
+    wrap = runs[-1]["argv"][runs[-1]["argv"].index("-p") + 1]
+    assert len(runs) == 2 and "Wrap up calmly" in wrap and "PROGRESS.md" in wrap, "a late pause still gets a wrap-up turn"
+    assert "_Paused." in text and "Auto-continue" not in text, text
+
+    for m, want in [("pause", True), ("Wait, I need the PC", True), ("stop", True), ("stop now.", True),
+                    ("Stop using grep, use rg", False), ("also check the logs", False)]:
+        assert bool(S.PAUSE.match(m)) == want, m
+
+    pid_file = TMP / "hang.pid"
+    pid_file.unlink(missing_ok=True)
+    text, _ = interrupt_with("hang", "c12", "/stop")
+    assert "Stopping the running task" in text, text
+    pid = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("/stop did not end the agent")
+    text, _ = asyncio.run(ask(make_pipe(), "/stop", chat="c12"))
+    assert "Nothing is running" in text, text
 
 
 if __name__ == "__main__":
