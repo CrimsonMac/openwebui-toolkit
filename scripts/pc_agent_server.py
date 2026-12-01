@@ -16,7 +16,8 @@ Options worth knowing:
                    Both are off by default, so a short spike never ends a task nobody is watching.
 
 Chat commands, handled here without the agent:
-  /help, /where, /cd PATH, /ls [PATH], /new (fresh session, same folder), /status
+  /help, /where, /cd PATH, /ls [PATH], /new (fresh session, same folder), /status,
+  /mode [read-only|edit|full] (this chat's permission mode, capped by --max-mode)
 """
 
 import argparse
@@ -37,9 +38,14 @@ MODES = {"read-only": "plan", "edit": "acceptEdits", "full": "bypassPermissions"
 ORDER = ["read-only", "edit", "full"]
 HELP = (
     "Commands: `/where` shows the folder, `/cd PATH` changes it, `/ls [PATH]` lists folders, "
-    "`/new` starts a fresh agent session, `/status` shows memory and model state. "
+    "`/new` starts a fresh agent session, `/mode read-only|edit|full` sets what the agent may do in this chat, "
+    "`/status` shows memory and model state. "
     "Anything else is a task for the agent."
 )
+
+
+# Tool results that mean the permission mode refused a step; nobody is there to approve it.
+BLOCKED = ("requires approval", "was blocked", "haven't granted", "permission to use")
 
 
 def mem_available_mb():
@@ -166,7 +172,20 @@ class Agent:
         if cmd == "/status":
             return self.status_text()
         if cmd == "/where":
-            return err or f"Working folder: `{folder}`" + (" (session in progress)" if self.state.get(chat_id).get("session_id") else "")
+            entry = self.state.get(chat_id)
+            mode = f", mode `{entry['mode']}`" if entry.get("mode") else ""
+            return err or f"Working folder: `{folder}`{mode}" + (" (session in progress)" if entry.get("session_id") else "")
+        if cmd == "/mode":
+            want = rest.strip().lower()
+            if not want:
+                current = self.state.get(chat_id).get("mode") or "the pipe's setting"
+                return f"Mode in this chat: {current}. Choose with `/mode read-only`, `/mode edit` or `/mode full` (allowed up to `{self.args.max_mode}`)."
+            if want not in MODES:
+                return "Modes: `read-only` (look only), `edit` (change files, no commands), `full` (run any command)."
+            if ORDER.index(want) > ORDER.index(self.args.max_mode):
+                return f"This server allows at most `{self.args.max_mode}`."
+            self.state.update(chat_id, mode=want)
+            return f"Mode in this chat is now `{want}`."
         if cmd == "/cd":
             path, err2 = self.resolve(rest, folder)
             if err2:
@@ -194,6 +213,7 @@ class Agent:
         if err:
             emit({"type": "error", "text": err})
             return
+        mode = self.state.get(chat_id).get("mode") or mode
         mode = mode if mode in MODES else "edit"
         if ORDER.index(mode) > ORDER.index(self.args.max_mode):
             mode = self.args.max_mode
@@ -215,11 +235,11 @@ class Agent:
             if session:
                 argv += ["--resume", session]
             emit({"type": "status", "text": f"Working in {folder} ({mode})", "folder": str(folder), "mode": mode})
-            self._stream(argv, folder, chat_id, emit)
+            self._stream(argv, folder, chat_id, emit, mode)
         finally:
             self.busy.release()
 
-    def _stream(self, argv, folder, chat_id, emit):
+    def _stream(self, argv, folder, chat_id, emit, mode="edit"):
         env = {k: v for k, v in os.environ.items() if k not in ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")}
         proc = subprocess.Popen(argv, cwd=str(folder), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1, start_new_session=True, env=env)
@@ -247,7 +267,7 @@ class Agent:
                     break
 
         threading.Thread(target=watch, daemon=True).start()
-        names, done = {}, False
+        names, done, blocked = {}, False, 0
         try:
             for line in proc.stdout:
                 try:
@@ -275,12 +295,19 @@ class Agent:
                             content = block.get("content")
                             if isinstance(content, list):
                                 content = "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
+                            if block.get("is_error") and any(m in str(content) for m in BLOCKED):
+                                blocked += 1
                             if not emit({"type": "tool_end", "id": block.get("tool_use_id"),
                                          "name": names.get(block.get("tool_use_id"), ""),
                                          "output": clip(content, 2000), "is_error": bool(block.get("is_error"))}):
                                 kill("the chat stopped the task")
                 elif kind == "result":
                     done = True
+                    if blocked and mode != "full":
+                        nxt = ORDER[min(ORDER.index(mode) + 1, len(ORDER) - 1)]
+                        emit({"type": "text", "text": (
+                            f"_{blocked} step(s) were blocked by the `{mode}` mode; nobody can approve them from here. "
+                            f"Send `/mode {nxt}` and repeat the task if it should be allowed._")})
                     if event.get("session_id"):
                         self.state.update(chat_id, session_id=event["session_id"])
                     emit({"type": "done", "subtype": event.get("subtype"), "turns": event.get("num_turns"),

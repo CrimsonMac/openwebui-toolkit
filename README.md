@@ -182,11 +182,12 @@ In a chat with PC Agent:
 | `/cd PATH` | Work in that folder from now on; relative to the current one. Only folders under a `--root` are allowed |
 | `/where`, `/status` | Current folder; free RAM, model and whether a task is running |
 | `/new` | Fresh agent session in the same folder |
+| `/mode read-only`, `/mode edit`, `/mode full` | What the agent may do in this chat; overrides the user setting, up to the server's `--max-mode` |
 | anything else | A task for the agent. The chat's session continues across messages |
 
 Stopping the reply in the chat stops the agent on the computer. One task runs at a time.
 
-**Permissions.** Each user picks a mode in the pipe's user settings, and the server's `--max-mode` caps it: `read-only` (look, no changes), `edit` (may change files, no commands), `full` (may run any command, no questions asked). Nobody is there to approve a step, so `edit` is the server default; allow `full` only for folders you can restore, such as git repositories.
+**Permissions.** Each user picks a mode in the pipe's user settings or per chat with `/mode`, and the server's `--max-mode` caps it: `read-only` (look, no changes), `edit` (may change files, no commands), `full` (may run any command, no questions asked). Nobody is there to approve a step: a blocked step fails, and the chat says how many were blocked and which `/mode` would allow them. `edit` is the server default; allow `full` only for folders you can restore, such as git repositories.
 
 **Memory.** Off by default, so a task nobody is watching is never cut short by a brief spike. If you want them: with `--ollama-url`, `--model` and `--min-free-gb`, the server refuses a task while the model is not loaded and too little RAM is free to load it, and says so in the chat; `--min-avail-mb` stops a running task when free RAM falls below that.
 

@@ -52,8 +52,12 @@ FAKE.write_text(textwrap.dedent(f"""
         time.sleep(60)
     out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Looking."}},
         {{"type": "tool_use", "id": "t1", "name": "Bash", "input": {{"command": "ls -la"}}}}]}}}})
-    out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "t1",
-        "content": [{{"type": "text", "text": "file.txt"}}]}}]}}}})
+    if task == "blocked":
+        out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "t1", "is_error": True,
+            "content": "This command requires approval"}}]}}}})
+    else:
+        out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "t1",
+            "content": [{{"type": "text", "text": "file.txt"}}]}}]}}}})
     out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Done: " + task}}]}}}})
     out({{"type": "result", "subtype": "success", "num_turns": 2, "duration_ms": 1500, "session_id": "sess-1"}})
 """))
@@ -202,6 +206,23 @@ def test_memory_gate_wrong_token_and_tasks():
     assert len(calls()) == before, "background tasks never reach the agent"
     text, _ = asyncio.run(ask(P.Pipe(), "hi"))
     assert "not set up" in text
+
+
+def test_mode_per_chat_and_blocked_notice():
+    pipe = make_pipe()
+    text, _ = asyncio.run(ask(pipe, "blocked", chat="c6"))
+    assert "1 step(s) were blocked by the `edit` mode" in text and "/mode full" in text, text
+    text, _ = asyncio.run(ask(pipe, "/mode full", chat="c6"))
+    assert "at most `edit`" in text, "the server cap applies to /mode too"
+    text, _ = asyncio.run(ask(pipe, "/mode read-only", chat="c6"))
+    assert "now `read-only`" in text, text
+    asyncio.run(ask(pipe, "look", chat="c6", mode="edit"))
+    argv = calls()[-1]["argv"]
+    assert argv[argv.index("--permission-mode") + 1] == "plan", "the chat's /mode beats the user setting"
+    text, _ = asyncio.run(ask(pipe, "/where", chat="c6"))
+    assert "mode `read-only`" in text, text
+    text, _ = asyncio.run(ask(pipe, "/mode sideways", chat="c6"))
+    assert "Modes:" in text
 
 
 def test_only_chat_messages_reach_the_pc_and_hints_are_stripped():
