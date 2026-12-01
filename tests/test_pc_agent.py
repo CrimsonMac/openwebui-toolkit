@@ -32,6 +32,7 @@ P = load("functions/pc_agent.py", "pc_agent")
 S.Agent.ping_seconds = 0.2
 S.Agent.retry_seconds = 0.1
 S.Agent.grace_seconds = 1
+S.Agent.remind_every = 10_000  # the memory reminder has its own test
 
 TMP = Path(tempfile.mkdtemp())
 WORK = TMP / "work"
@@ -84,6 +85,26 @@ FAKE.write_text(textwrap.dedent(f"""
         else:
             out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Heard: " + heard.splitlines()[1] if heard else "Done without news."}}]}}}})
         out({{"type": "result", "subtype": "success", "num_turns": 2, "duration_ms": 500, "session_id": "sess-1"}})
+        sys.exit(0)
+    if task in ("stuck", "forgetful"):
+        # The same kind of command fails over and over; the hook shows what the server told the agent meanwhile.
+        import shlex, subprocess
+        settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+        hook = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        heard = []
+        for i in range(1, 7):
+            cmd = f"frida -p {{1000 + i}} -l x.js | head" if task == "stuck" else f"ls dir{{i}}"
+            res = "Attaching...\\nFailed to attach: target terminated with signal 9" if task == "stuck" else "file.txt"
+            if task == "forgetful" and i == 2:
+                out({{"type": "system", "subtype": "compact_boundary"}})
+            out({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": f"s{{i}}", "name": "Bash", "input": {{"command": cmd}}}}]}}}})
+            out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": f"s{{i}}", "content": res}}]}}}})
+            time.sleep(0.3)
+            r = subprocess.run(shlex.split(hook), input=json.dumps({{"hook_event_name": "PostToolUse"}}), capture_output=True, text=True)
+            if r.stdout.strip():
+                heard.append(json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Heard: " + (" || ".join(heard) or "nothing")}}]}}}})
+        out({{"type": "result", "subtype": "success", "num_turns": 7, "duration_ms": 500, "session_id": "sess-1"}})
         sys.exit(0)
     if task == "slow":
         time.sleep(1.5)
@@ -438,6 +459,86 @@ def test_messages_sent_mid_run_reach_the_agent():
         raise AssertionError("/stop did not end the agent")
     text, _ = asyncio.run(ask(make_pipe(), "/stop", chat="c12"))
     assert "Nothing is running" in text, text
+
+
+def test_stuck_detector_counts_repeated_failures():
+    St = S.Stuck
+    # the same command failing, numbers ignored, even when a pipe hides the exit code
+    d = St()
+    hits = [d.record("Bash", {"command": f"frida -p {n} -l x.js | head"}, "Failed to attach: timeout was reached", False) for n in (11, 12, 13)]
+    assert hits[:2] == [None, None] and hits[2], hits
+    assert "Failed approaches" in hits[2]["note"] and "different" in hits[2]["note"] and "never run them again" in hits[2]["note"]
+    assert "frida" in hits[2]["ledger"] and "timeout was reached" in hits[2]["ledger"], hits[2]["ledger"]
+    assert d.record("Bash", {"command": "frida -p 14"}, "Failed to attach", False) is None, "no second note straight away"
+    # six of the last eight attempts with one program, whatever the arguments
+    d = St()
+    hit = None
+    for n in range(6):
+        hit = d.record("Bash", {"command": f"adb -s dev shell run{'x' * n}"}, "Exit code 1\nerror", True) or hit
+    assert hit and "6 of the last 6 `adb` attempts failed" in hit["note"], hit
+    # a success in between resets the same-command count; harmless searches and permission blocks do not count
+    d = St()
+    assert d.record("Bash", {"command": "make 1"}, "boom", True) is None
+    assert d.record("Bash", {"command": "make 1"}, "boom", True) is None
+    assert d.record("Bash", {"command": "make 1"}, "ok", False) is None
+    assert d.record("Bash", {"command": "make 1"}, "boom", True) is None
+    for _ in range(10):
+        assert d.record("Bash", {"command": "grep -r error src | head"}, "src/a.c: error handling failed", False) is None
+        assert d.record("Bash", {"command": "adb devices"}, "This command requires approval", True) is None
+    # the same program coming up again says so
+    d = St()
+    for _ in range(3):
+        d.record("Bash", {"command": "frida a"}, "Failed", True)
+    d.cool = 0
+    again = None
+    for _ in range(3):
+        again = d.record("Bash", {"command": "frida a"}, "Failed", True) or again
+    assert again and "2th time" in again["note"], again
+    assert S.program("cd /x && VAR=1 sudo timeout 30 /usr/bin/frida -p 5 | head") == "frida"
+    assert S.program('adb -s 1.2.3.4:5555 shell "ps -A | grep x"') == "adb"
+
+
+def test_stuck_agent_is_told_to_rethink_and_the_ledger_follows_it():
+    text, _ = asyncio.run(ask(make_pipe(), "stuck", chat="c13"))
+    assert "Stuck check: the agent was told to stop, write down what failed" in text, text
+    heard = text[text.index("Heard: "):]
+    assert heard.count("Stuck check:") == 1 and "Failed approaches - do not retry" in heard, heard
+    assert "the same command failed 3 times in a row" in heard, heard
+    assert "The user sent this" not in heard, "a server note is not presented as the user's message"
+    ledger = S.Handler.agent.state.get("c13").get("failed")
+    assert ledger and "frida" in ledger[0], ledger
+    assert S.Handler.agent.continue_prompt("c13").startswith(S.CONTINUE_PROMPT) and "do not retry them" in S.Handler.agent.continue_prompt("c13")
+    assert S.Handler.agent.continue_prompt("nobody") == S.CONTINUE_PROMPT
+    asyncio.run(ask(make_pipe(), "/new", chat="c13"))
+    assert not S.Handler.agent.state.get("c13").get("failed"), "/new forgets the failures"
+
+
+def test_long_runs_are_told_to_keep_notes():
+    S.Agent.remind_every = 3
+    try:
+        text, _ = asyncio.run(ask(make_pipe(), "forgetful", chat="c14"))
+    finally:
+        S.Agent.remind_every = 10_000
+    heard = text[text.index("Heard: "):]
+    assert "was just summarized" in heard and "read PROGRESS.md" in heard, "after a summary it must re-read its notes"
+    assert "steps have passed since PROGRESS.md was last updated" in heard and "Facts:" in heard and "PROGRESS-archive.md" in heard, heard
+    assert "Memory check: the agent was told to save or re-read its notes" in text, text
+    assert "The user sent this" not in heard
+    # a notes file that keeps changing is left alone
+    S.Agent.remind_every = 3
+    try:
+        (WORK / "PROGRESS.md").unlink(missing_ok=True)
+        async def touching():
+            task = asyncio.ensure_future(ask(make_pipe(), "forgetful", chat="c15"))
+            while not task.done():
+                (WORK / "PROGRESS.md").write_text(str(time.time_ns()))
+                await asyncio.sleep(0.05)
+            return await task
+        text, _ = asyncio.run(touching())
+    finally:
+        S.Agent.remind_every = 10_000
+        (WORK / "PROGRESS.md").unlink(missing_ok=True)
+    assert "steps have passed since" not in text[text.index("Heard: "):], "notes kept up to date need no reminder"
 
 
 if __name__ == "__main__":

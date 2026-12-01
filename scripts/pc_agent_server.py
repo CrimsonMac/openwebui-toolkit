@@ -61,7 +61,8 @@ NO_HUMAN_TOOLS = "AskUserQuestion EnterPlanMode ExitPlanMode"
 
 # Auto-continue: small models often end a reply by announcing the next step instead of taking it.
 CONTINUE_PROMPT = (
-    "Continue the task. If PROGRESS.md exists in the working folder, read it first to see what is done and what is next. "
+    "Continue the task. If PROGRESS.md exists in the working folder, read it first to see what is done and what is next, "
+    "and read its \"Failed approaches\" section: never repeat anything listed there. "
     "Do the next step now with a tool call; do not describe it first. "
     "If the whole task is finished, reply with a short final report instead."
 )
@@ -86,11 +87,19 @@ WRAP_UP = (
 
 
 def inbox_note(messages, after_last_step=False):
-    listed = "\n".join(f"- {m}" for m in messages)
-    intro = "The user sent this while you were working" + (" (it arrived after your last step)" if after_last_step else "")
-    if any(PAUSE.match(m) for m in messages):
+    """What the agent is told. messages: (kind, text) pairs; kind "user" is typed by the person, "rethink" comes from the server."""
+    users = [t for k, t in messages if k == "user"]
+    notes = [t for k, t in messages if k != "user"]
+    if any(PAUSE.match(m) for m in users):
+        listed = "\n".join(f"- {m}" for m in users)
+        intro = "The user sent this while you were working" + (" (it arrived after your last step)" if after_last_step else "")
         return f"{intro}:\n{listed}\n{WRAP_UP}"
-    return f"{intro}:\n{listed}\nRead it now and follow it before you go on. Say in one line how you are taking it into account."
+    parts = []
+    if users:
+        listed = "\n".join(f"- {m}" for m in users)
+        intro = "The user sent this while you were working" + (" (it arrived after your last step)" if after_last_step else "")
+        parts.append(f"{intro}:\n{listed}\nRead it now and follow it before you go on. Say in one line how you are taking it into account.")
+    return "\n\n".join(parts + notes)
 
 
 def read_inbox(folder):
@@ -98,11 +107,12 @@ def read_inbox(folder):
     messages = []
     for f in sorted(Path(folder).glob("*.json")):
         try:
-            text = json.loads(f.read_text())["text"]
+            data = json.loads(f.read_text())
+            text, kind = str(data["text"]), str(data.get("kind") or "user")
             f.unlink()
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        messages.append(str(text))
+        messages.append((kind, text))
     return messages
 
 
@@ -116,6 +126,127 @@ def inbox_hook(path):
     if messages:
         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": inbox_note(messages)}}))
     return 0
+
+
+# Stuck detection: a small model that meets a wall tends to run the same kind of command again and again with
+# tiny changes, and a context summary erases the memory of having tried. The server counts failures and, after a
+# few, tells the agent to stop, write the failures down, and look for a different way (it never ends the task).
+READ_ONLY = {
+    "grep", "rg", "cat", "ls", "find", "head", "tail", "sed", "wc", "strings", "file", "stat", "du", "diff", "sort",
+    "awk", "pwd", "which", "readelf", "objdump", "nm", "xxd", "hexdump", "echo", "git", "sleep", "jq", "cut", "tr", "uniq",
+}
+WRAPPERS = {"sudo", "time", "nohup", "env", "timeout", "nice", "exec", "command", "builtin"}
+FAIL_TEXT = re.compile(
+    r"\b(failed|timed out|timeout|was reached|terminated|denied|refused|no such file|not found|unable to|cannot|"
+    r"can't|traceback|segmentation fault|killed|aborted)\b", re.IGNORECASE)
+
+RETHINK = (
+    "Stuck check: {what}. Do not run another command of this kind yet. Stop and rethink, but do not give up on the task:\n"
+    "1. Open PROGRESS.md and add (or extend) a section \"## Failed approaches - do not retry\" with one line for each thing "
+    "you tried: the command or idea, the exact error, and your best guess why it failed. Include this one. These are failures: "
+    "never run them again, not even with other options.\n"
+    "2. Write down at least two genuinely different ways to reach the same goal (another tool, method or source, not the same "
+    "command with other arguments). Say which looks most likely to work and why, and put it under \"Next\".\n"
+    "3. If none of them is workable, mark that part \"blocked\" in PROGRESS.md with the reason and go on with the next "
+    "unfinished part of the task.\n"
+    "Then continue with a tool call."
+)
+
+
+MEMORY_NOTE = (
+    "Memory check: {n} steps have passed since PROGRESS.md was last updated. Your context gets summarized and you then forget "
+    "details, so write them down now, before the next step. Keep these sections in PROGRESS.md:\n"
+    "- Done: each finished step with its result and the files it made.\n"
+    "- Facts: what you verified (paths, versions, names), and every command that worked, written out exactly, so you never have "
+    "to rediscover it.\n"
+    "- Failed approaches - do not retry: what you tried, the exact error, why you think it failed.\n"
+    "- Next: the very next step.\n"
+    "Before you start any step, check Done and Failed approaches: if it is there, it is not new, do not do it again. "
+    "Keep the file under about 150 lines: move old detail into PROGRESS-archive.md and leave one line each. Then continue."
+)
+REREAD_NOTE = (
+    "Memory check: your context was just summarized, so details are missing and anything you think you remember may be wrong. "
+    "Before your next step, read PROGRESS.md (Done, Facts, Failed approaches, Next) and work from that. Do not redo what is in Done, "
+    "and never repeat what is under Failed approaches."
+)
+NOTICES = {
+    "rethink": "_Stuck check: the agent was told to stop, write down what failed and try a different way._",
+    "memory": "_Memory check: the agent was told to save or re-read its notes in PROGRESS.md._",
+}
+
+
+def progress_mtime(folder):
+    try:
+        return (Path(folder) / "PROGRESS.md").stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def program(command):
+    """The program a shell command runs: 'cd x && VAR=1 sudo frida -p 5' gives 'frida'."""
+    for segment in re.split(r"&&|\|\||;|\|", str(command).split("\n")[0]):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            words = segment.split()
+        words = [w for w in words if w not in WRAPPERS and not re.match(r"^\w+=", w) and not re.match(r"^-|^\d+$", w)]
+        if words and os.path.basename(words[0]) != "cd":
+            return os.path.basename(words[0]).lower()
+    return ""
+
+
+class Stuck:
+    """Notices an agent repeating something that keeps failing, within one message's task."""
+
+    WINDOW, LIMIT = 8, 6  # this many of the last 8 attempts with one program failed
+    SAME = 3  # one command (numbers ignored) failed this many times
+    COOLDOWN = 6  # results to wait after a note before the next one
+
+    def __init__(self):
+        self.recent, self.same, self.raised, self.cool = {}, {}, {}, 0
+
+    @staticmethod
+    def failed(name, args, output, is_error):
+        text = str(output or "")
+        if any(m in text for m in BLOCKED):
+            return False  # a permission block is handled by the mode notice, not by this
+        if is_error:
+            return True
+        if name == "Bash":
+            cmd = str((args or {}).get("command") or "")
+            return program(cmd) not in READ_ONLY and bool(FAIL_TEXT.search(text[:1500]))
+        return False
+
+    def record(self, name, args, output, is_error):
+        """Returns None, or what to tell the agent and note down once an attempt looks like a loop."""
+        cmd = str((args or {}).get("command") or "") if name == "Bash" else ""
+        key = (program(cmd) or name) if name == "Bash" else name
+        norm = re.sub(r"\d+", "#", " ".join(cmd.split()))[:200] if cmd else ""
+        bad = self.failed(name, args, output, is_error)
+        history = self.recent.setdefault(key, [])
+        history.append(bad)
+        del history[:-self.WINDOW]
+        if norm:
+            self.same[norm] = self.same.get(norm, 0) + 1 if bad else 0
+        if self.cool > 0:
+            self.cool -= 1
+            return None
+        why = None
+        if norm and self.same.get(norm, 0) >= self.SAME:
+            why = f"the same command failed {self.same[norm]} times in a row"
+        elif sum(history) >= self.LIMIT:
+            why = f"{sum(history)} of the last {len(history)} `{key}` attempts failed"
+        if not why:
+            return None
+        lines = [l.strip() for l in str(output or "").splitlines() if l.strip()]
+        error = next((l for l in lines if FAIL_TEXT.search(l)), lines[-1] if lines else "no output")
+        times = self.raised[key] = self.raised.get(key, 0) + 1
+        what = why + (f" (this is the {times}th time `{key}` has come up)" if times > 1 else "")
+        self.recent[key], self.cool = [], self.COOLDOWN
+        for k in [k for k in self.same if self.same[k] >= self.SAME or k == norm]:
+            self.same[k] = 0
+        example = clip(cmd or name, 120).replace("\n", " ")
+        return {"note": RETHINK.format(what=what), "ledger": f"{why}: {example} -> {clip(error, 120)}"}
 
 
 def continue_reason(info):
@@ -208,6 +339,8 @@ class Run:
         self.after_pause = 0  # steps the agent started after it was asked to pause
         self.stop = None  # set while an agent process runs: ends it
         self.finished = threading.Event()
+        self.stuck = Stuck()
+        self.mem_step, self.mem_mtime = 0, None  # step of the last notes check, and PROGRESS.md's timestamp then
 
     def emit(self, event):
         """Sends to whoever follows the task now. A dropped chat starts the grace period instead of a stop."""
@@ -231,21 +364,25 @@ class Run:
         with self.lock:
             return 0 if self.detached is None else time.monotonic() - self.detached
 
-    def send(self, text):
+    def send(self, text, kind="user"):
         with self.lock:
             self.inbox.mkdir(parents=True, exist_ok=True)
             name = self.inbox / f"{time.time_ns()}.json"
             tmp = self.inbox / f".{name.name}.tmp"
-            tmp.write_text(json.dumps({"text": text}))
+            tmp.write_text(json.dumps({"text": text, "kind": kind}))
             os.replace(tmp, name)
-            self.pending.append((name, text))
+            self.pending.append((name, kind, text))
 
     def delivered(self):
-        """Messages the hook has handed to the agent since the last check."""
+        """(kind, text) of what the hook has handed to the agent since the last check."""
         with self.lock:
-            done = [text for name, text in self.pending if not name.exists()]
-            self.pending = [(name, text) for name, text in self.pending if name.exists()]
+            done = [(kind, text) for name, kind, text in self.pending if not name.exists()]
+            self.pending = [(name, kind, text) for name, kind, text in self.pending if name.exists()]
             return done
+
+    def waiting(self, kind):
+        with self.lock:
+            return any(k == kind for _, k, _ in self.pending)
 
     def undelivered(self):
         with self.lock:
@@ -264,7 +401,8 @@ class Agent:
     ping_seconds = 5  # how often a running task checks memory and whether the chat is still listening
     retry_seconds = 30  # pause before continuing after the agent process ended without a result
     grace_seconds = 10  # how long a task outlives its chat connection, waiting for a message sent mid-run
-    pause_steps = 30  # a pause lets the agent wrap up; only one that keeps working past this many steps is stopped
+    remind_every = 25  # steps without a PROGRESS.md update before the agent is told to write its notes down
+    pause_steps = 8  # a pause lets the agent wrap up (save notes, stop what it started, commit); one that keeps working past this is stopped
 
     def __init__(self, args):
         self.args = args
@@ -274,6 +412,13 @@ class Agent:
         self.procs = set()  # running agent processes, ended when the server stops
         self.runs = {}  # chat id -> Run, while that chat's task runs
         self.inbox_dir = Path(os.path.expanduser(args.state)).parent / "inbox"
+
+    def continue_prompt(self, chat_id):
+        """The automatic 'continue', plus what already failed in this chat so a summary cannot make it forget."""
+        failed = self.state.get(chat_id).get("failed") or []
+        if not failed:
+            return CONTINUE_PROMPT
+        return CONTINUE_PROMPT + "\nThese already failed in this chat; do not retry them:\n" + "\n".join(f"- {f}" for f in failed)
 
     def hook_settings(self, inbox):
         hook = shlex.join([sys.executable, "-I", os.path.abspath(__file__), "--inbox-hook", str(inbox)])
@@ -385,10 +530,10 @@ class Agent:
             path, err2 = self.resolve(rest, folder)
             if err2:
                 return err2
-            self.state.update(chat_id, folder=str(path), session_id=None)
+            self.state.update(chat_id, folder=str(path), session_id=None, failed=[])
             return f"Working folder is now `{path}`. A fresh agent session starts with the next task."
         if cmd == "/new":
-            self.state.update(chat_id, session_id=None)
+            self.state.update(chat_id, session_id=None, failed=[])
             return "Fresh agent session; the next task starts without the earlier context."
         if cmd == "/ls":
             path, err2 = self.resolve(rest or str(folder), folder)
@@ -432,6 +577,7 @@ class Agent:
                 return
             emit({"type": "status", "text": f"Working in {folder} ({mode})", "folder": str(folder), "mode": mode})
             prompt, auto, stalls, crashes, seconds, info = message, 0, 0, 0, 0, {}
+            run.mem_mtime = progress_mtime(folder)
             while True:
                 if run.halted:
                     emit({"type": "error", "text": "Task stopped: stopped from the chat with /stop."})
@@ -454,7 +600,8 @@ class Agent:
                     emit({"type": "error", "text": f"Task stopped: {info['stopped']}."})
                     return
                 late = run.undelivered()  # sent after the agent's last step
-                if late and any(PAUSE.match(m) for m in late) and not run.paused:
+                users = [t for k, t in late if k == "user"]
+                if users and any(PAUSE.match(m) for m in users) and not run.paused:
                     # The agent never saw the pause: give it one turn to wrap up and document.
                     run.paused = True
                     emit({"type": "text", "text": "_Asking the agent to wrap up and document where it stopped._"})
@@ -466,9 +613,10 @@ class Agent:
                     info["done"] = True
                     break
                 if late:
-                    emit({"type": "text", "text": "_Passing on the message you sent while it worked._"})
-                    emit({"type": "status", "text": "Passing on your message"})
-                    prompt, stalls = "\n\n".join(late), 0
+                    kinds = [k for k, _ in late if k != "user"]
+                    emit({"type": "text", "text": "_Passing on the message you sent while it worked._" if users else NOTICES.get(kinds[0], "")})
+                    emit({"type": "status", "text": "Passing on your message" if users else "Notes check"})
+                    prompt, stalls = "\n\n".join(users + [t for k, t in late if k != "user"]), 0
                     continue
                 why = continue_reason(info)
                 if not why or self.args.auto_continue <= 0:
@@ -490,7 +638,7 @@ class Agent:
                     # A crash or a backend hiccup (Ollama restarting, the model reloading): wait longer each time.
                     crashes += 1
                     time.sleep(min(self.retry_seconds * 2 ** (crashes - 1), self.retry_seconds * 20))
-                prompt = CONTINUE_PROMPT
+                prompt = self.continue_prompt(chat_id)
             if info.get("done"):
                 emit({"type": "done", "subtype": info.get("subtype"), "turns": info.get("turns"), "seconds": seconds})
             else:
@@ -535,7 +683,7 @@ class Agent:
 
         run.stop = kill
         threading.Thread(target=watch, daemon=True).start()
-        names, steps, done, blocked = {}, {}, False, 0
+        names, steps, inputs, done, blocked = {}, {}, {}, False, 0
         info = {"done": False, "tools": 0, "ok_tools": 0, "last_text": ""}
         try:
             for line in proc.stdout:
@@ -546,6 +694,9 @@ class Agent:
                 kind = event.get("type")
                 if kind == "system" and event.get("subtype") == "init" and event.get("session_id"):
                     self.state.update(chat_id, session_id=event["session_id"], folder=str(folder))
+                elif kind == "system" and "compact" in str(event.get("subtype")):
+                    if not run.paused and not run.waiting("memory"):
+                        run.send(REREAD_NOTE, kind="memory")
                 elif kind == "assistant":
                     for block in (event.get("message") or {}).get("content") or []:
                         if block.get("type") == "text" and block.get("text", "").strip():
@@ -557,6 +708,7 @@ class Agent:
                             run.steps += 1
                             summary = tool_summary(block.get("name"), block.get("input"))
                             names[block.get("id")], steps[block.get("id")] = (block.get("name"), summary), run.steps
+                            inputs[block.get("id")] = block.get("input")
                             emit({"type": "tool_start", "id": block.get("id"), "name": block.get("name"), "step": run.steps,
                                   "summary": summary})
                             if run.paused:
@@ -573,16 +725,33 @@ class Agent:
                                 blocked += 1
                             elif not block.get("is_error"):
                                 info["ok_tools"] += 1
+                            hit = None
+                            if not run.paused:
+                                use = block.get("tool_use_id")
+                                hit = run.stuck.record(names.get(use, ("", ""))[0], inputs.get(use), content, bool(block.get("is_error")))
+                            if not run.paused and run.steps - run.mem_step >= self.remind_every:
+                                # Long runs forget: if the notes file has not changed since the last check, say so.
+                                stamp = progress_mtime(folder)
+                                if stamp == run.mem_mtime and not run.waiting("memory"):
+                                    run.send(MEMORY_NOTE.format(n=run.steps - run.mem_step), kind="memory")
+                                run.mem_step, run.mem_mtime = run.steps, stamp
+                            if hit and not run.waiting("rethink"):
+                                run.send(hit["note"], kind="rethink")
+                                failed = (self.state.get(chat_id).get("failed") or [])[-14:] + [hit["ledger"]]
+                                self.state.update(chat_id, failed=failed)
                             emit({"type": "tool_end", "id": block.get("tool_use_id"),
                                   "name": names.get(block.get("tool_use_id"), ("", ""))[0],
                                   "summary": names.get(block.get("tool_use_id"), ("", ""))[1], "step": steps.get(block.get("tool_use_id")),
                                   "output": clip(content, 2000), "is_error": bool(block.get("is_error"))})
                     got = run.delivered()
-                    if got:
-                        quoted = "; ".join(" ".join(m.split())[:120] for m in got)
+                    users = [t for k, t in got if k == "user"]
+                    if users:
+                        quoted = "; ".join(" ".join(m.split())[:120] for m in users)
                         emit({"type": "text", "text": f"_The agent got your message: {quoted}_"})
-                        if any(PAUSE.match(m) for m in got):
+                        if any(PAUSE.match(m) for m in users):
                             run.paused, run.after_pause = True, 0
+                    for note_kind in dict.fromkeys(k for k, _ in got if k != "user"):
+                        emit({"type": "text", "text": NOTICES.get(note_kind, "")})
                 elif kind == "result":
                     done = True
                     if blocked and mode != "full":
