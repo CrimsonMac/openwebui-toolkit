@@ -362,6 +362,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return False
 
+        preview = " ".join(message.split())[:80]
+        sys.stderr.write(f"chat {chat_id[:8]}: {preview}\n")
         if not message:
             emit({"type": "error", "text": "Empty message."})
             return

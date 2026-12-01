@@ -1,13 +1,14 @@
 """
 title: PC Agent
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 required_open_webui_version: 0.5.0
 description: A model entry that hands each message to a terminal coding agent running on your own computer (Claude Code pointed at a local model, for example) and streams back what it does - its replies, the commands it runs and their output. Each chat keeps its own agent session and working folder; pick the folder with /cd. Needs scripts/pc_agent_server.py running on that computer.
 """
 
 import asyncio
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -22,6 +23,10 @@ def _text(content: Any) -> str:
     if isinstance(content, list):
         return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
     return "" if content is None else str(content)
+
+
+# Hints other filters append to the user message (Tool Coach); they name Open WebUI tools the agent does not have.
+HINT = re.compile(r"\s*\[Hint: these may fit this message:.*?\]\s*$", re.DOTALL)
 
 
 def _fence(text: str) -> str:
@@ -90,8 +95,11 @@ class Pipe:
         __event_emitter__: Optional[Callable[[dict], Awaitable[None]]] = None,
         __task__: Optional[str] = None,
     ):
-        if __task__:
-            # Titles, tags and follow-ups belong to the task model, never to the agent.
+        chat_id = (__metadata__ or {}).get("chat_id")
+        if __task__ or not chat_id or body.get("stream") is False:
+            # Only a message typed in a chat reaches the PC. Titles, tags and follow-ups (__task__) and
+            # internal calls from other filters or actions (Auto Memory, Context Trim summaries, Handoff
+            # Brief: no chat id, no streaming) are answered here, so they never start a task on the computer.
             yield ""
             return
         if not self.valves.server_url or not self.valves.token:
@@ -103,12 +111,13 @@ class Pipe:
                 await __event_emitter__({"type": "status", "data": {"description": text, "done": done}})
 
         messages = body.get("messages") or []
-        message = next((_text(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "").strip()
+        message = next((_text(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "")
+        message = HINT.sub("", message).strip()
         uv = (__user__ or {}).get("valves")
         mode = getattr(uv, "mode", "edit") if uv else "edit"
         user_folder = getattr(uv, "default_folder", "") if uv else ""
         payload = {
-            "chat_id": (__metadata__ or {}).get("chat_id") or "default",
+            "chat_id": chat_id,
             "message": message,
             "default_folder": user_folder or self.valves.default_folder,
             "mode": mode,

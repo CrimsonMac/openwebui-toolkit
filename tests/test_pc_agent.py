@@ -204,6 +204,25 @@ def test_memory_gate_wrong_token_and_tasks():
     assert "not set up" in text
 
 
+def test_only_chat_messages_reach_the_pc_and_hints_are_stripped():
+    async def internal(body, metadata):
+        out = []
+        async for piece in make_pipe().pipe(body, __metadata__=metadata):
+            out.append(piece)
+        return "".join(out)
+
+    before = len(calls())
+    memory_pass = {"messages": [{"role": "user", "content": "Extract lasting facts"}], "stream": False}
+    assert asyncio.run(internal(memory_pass, {})) == "", "no chat id: Auto Memory, summaries, actions"
+    assert asyncio.run(internal(memory_pass, {"chat_id": "c5"})) == "", "non-streaming calls are internal too"
+    assert len(calls()) == before, "internal calls never start a task on the computer"
+
+    hinted = "fix the tests\n\n[Hint: these may fit this message: skills test-writing (load with view_skill first). Use them if they help.]"
+    text, _ = asyncio.run(ask(make_pipe(), hinted, chat="c5"))
+    task = calls()[-1]["argv"][calls()[-1]["argv"].index("-p") + 1]
+    assert task == "fix the tests", task
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):
