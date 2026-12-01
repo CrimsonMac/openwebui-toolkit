@@ -39,6 +39,7 @@ Replace the path with any file from the tables below. Pasting the file's content
 | [quick_answer.py](functions/quick_answer.py) | Filter (switch) | A switch in the message box that turns off the thinking phase for quick questions |
 | [handoff_brief.py](functions/handoff_brief.py) | Action | Button under a reply that writes a brief of the whole chat to paste into a fresh one |
 | [second_opinion.py](functions/second_opinion.py) | Pipe | A model entry where one model drafts, a second reviews, and the first revises |
+| [pc_agent.py](functions/pc_agent.py) | Pipe | A model entry that hands each message to a terminal coding agent on your own computer and streams back its replies, commands and output; each chat has its own folder and session. Details [below](#pc-agent-in-detail) |
 
 ## Tools
 
@@ -154,6 +155,42 @@ How memories reach the model: at the start of a chat the newest memories (up to 
 Temporary chats are never read for memories.
 
 The idle pass does not cost the chat its prompt cache: measured on Ollama, a 30,000-token conversation was picked up again instantly after an unrelated short request in between.
+
+## PC Agent in detail
+
+Use a terminal coding agent on your computer from any device that can open Open WebUI, a phone included. The agent (Claude Code by default, which can run against a local Ollama model) works in a folder you pick, with that computer's shell, files and tools; the chat shows its replies, and each command it runs with the output in a collapsed section.
+
+Two parts:
+
+- [scripts/pc_agent_server.py](scripts/pc_agent_server.py) runs on the computer. Standard library only.
+- [functions/pc_agent.py](functions/pc_agent.py) is the pipe in Open WebUI. It adds a model called **PC Agent**.
+
+On the computer, make a secret and start the server:
+
+```bash
+mkdir -p ~/.config/pc-agent && python -c "import secrets; print(secrets.token_urlsafe(32))" > ~/.config/pc-agent/token && chmod 600 ~/.config/pc-agent/token
+python scripts/pc_agent_server.py --token-file ~/.config/pc-agent/token --root ~/Projects --max-mode edit
+```
+
+Then import the pipe, and in its valves set `server_url` (the computer's address and port 8765) and `token`.
+
+In a chat with PC Agent:
+
+| Message | Effect |
+|---|---|
+| `/ls`, `/ls PATH` | List folders, to find the one you want |
+| `/cd PATH` | Work in that folder from now on; relative to the current one. Only folders under a `--root` are allowed |
+| `/where`, `/status` | Current folder; free RAM, model and whether a task is running |
+| `/new` | Fresh agent session in the same folder |
+| anything else | A task for the agent. The chat's session continues across messages |
+
+Stopping the reply in the chat stops the agent on the computer. One task runs at a time.
+
+**Permissions.** Each user picks a mode in the pipe's user settings, and the server's `--max-mode` caps it: `read-only` (look, no changes), `edit` (may change files, no commands), `full` (may run any command, no questions asked). Nobody is there to approve a step, so `edit` is the server default; allow `full` only for folders you can restore, such as git repositories.
+
+**Memory.** With `--ollama-url`, `--model` and `--min-free-gb`, the server refuses a task while the model is not loaded and too little RAM is free to load it, and says so in the chat, instead of pushing the computer into swap. `--min-avail-mb` (1500) stops a running task when free RAM runs out.
+
+**Safety.** The server runs commands as your user. Keep the token secret, let only Open WebUI's machine reach the port, and never expose it to the internet. `--command` takes any wrapper, for example one that starts the agent in a memory-limited cgroup or points it at a local model.
 
 ## Context Trim in detail
 

@@ -1,0 +1,161 @@
+"""
+title: PC Agent
+author: Crimson
+version: 1.0.0
+required_open_webui_version: 0.5.0
+description: A model entry that hands each message to a terminal coding agent running on your own computer (Claude Code pointed at a local model, for example) and streams back what it does - its replies, the commands it runs and their output. Each chat keeps its own agent session and working folder; pick the folder with /cd. Needs scripts/pc_agent_server.py running on that computer.
+"""
+
+import asyncio
+import json
+import threading
+import urllib.error
+import urllib.request
+from typing import Any, Awaitable, Callable, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
+def _text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text")
+    return "" if content is None else str(content)
+
+
+def _fence(text: str) -> str:
+    text = text.rstrip() or "(no output)"
+    ticks = "```"
+    while ticks in text:
+        ticks += "`"
+    return f"{ticks}\n{text}\n{ticks}"
+
+
+class Pipe:
+    class Valves(BaseModel):
+        server_url: str = Field("", description="Address of pc_agent_server.py, e.g. http://192.168.1.10:8765. Required.")
+        token: str = Field("", description="The shared secret from the server's token file. Required.")
+        default_folder: str = Field("", description="Folder a new chat starts in. Empty = the server's first allowed folder.")
+        max_turns: int = Field(40, description="Most agent steps per message.")
+        show_tool_output: bool = Field(True, description="Show each command and its output in a collapsed section.")
+        connect_timeout: int = Field(15, description="Seconds to wait for the server to answer.")
+
+    class UserValves(BaseModel):
+        mode: Literal["read-only", "edit", "full"] = Field(
+            "edit",
+            description="read-only: look, no changes. edit: may change files, no commands. full: may run any command. The server may cap this.",
+        )
+        default_folder: str = Field("", description="Your own starting folder for new chats. Empty = the admin default.")
+
+    def __init__(self):
+        self.valves = self.Valves()
+
+    def pipes(self) -> list:
+        return [{"id": "pc-agent", "name": "PC Agent"}]
+
+    def _stream(self, payload: dict, queue: "asyncio.Queue", loop: asyncio.AbstractEventLoop, holder: dict) -> None:
+        """Runs in a thread: reads the server's JSON lines and hands them to the event loop."""
+
+        def put(item):
+            loop.call_soon_threadsafe(queue.put_nowait, item)
+
+        req = urllib.request.Request(
+            self.valves.server_url.rstrip("/") + "/chat",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valves.token}"},
+        )
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.valves.connect_timeout)
+            holder["resp"] = resp
+            # The server sends a ping every 5 seconds, so the read timeout only trips if it really went away.
+            for line in resp:
+                try:
+                    put(json.loads(line))
+                except ValueError:
+                    continue
+        except urllib.error.HTTPError as e:
+            put({"type": "error", "text": "The PC agent refused the request (wrong token?)." if e.code == 401 else f"PC agent error {e.code}."})
+        except Exception as e:
+            if not holder.get("closed"):
+                put({"type": "error", "text": f"Cannot reach the PC agent at {self.valves.server_url}: {e}"})
+        finally:
+            put(None)
+
+    async def pipe(
+        self,
+        body: dict,
+        __user__: Optional[dict] = None,
+        __metadata__: Optional[dict] = None,
+        __event_emitter__: Optional[Callable[[dict], Awaitable[None]]] = None,
+        __task__: Optional[str] = None,
+    ):
+        if __task__:
+            # Titles, tags and follow-ups belong to the task model, never to the agent.
+            yield ""
+            return
+        if not self.valves.server_url or not self.valves.token:
+            yield "PC Agent is not set up: fill in the server address and token in this function's valves."
+            return
+
+        async def status(text: str, done: bool = False):
+            if __event_emitter__:
+                await __event_emitter__({"type": "status", "data": {"description": text, "done": done}})
+
+        messages = body.get("messages") or []
+        message = next((_text(m.get("content")) for m in reversed(messages) if m.get("role") == "user"), "").strip()
+        uv = (__user__ or {}).get("valves")
+        mode = getattr(uv, "mode", "edit") if uv else "edit"
+        user_folder = getattr(uv, "default_folder", "") if uv else ""
+        payload = {
+            "chat_id": (__metadata__ or {}).get("chat_id") or "default",
+            "message": message,
+            "default_folder": user_folder or self.valves.default_folder,
+            "mode": mode,
+            "max_turns": self.valves.max_turns,
+        }
+
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+        holder: dict = {}
+        threading.Thread(target=self._stream, args=(payload, queue, loop, holder), daemon=True).start()
+        await status("Sending the task to the PC...")
+        wrote_text = False
+        try:
+            while True:
+                event = await queue.get()
+                if event is None:
+                    break
+                kind = event.get("type")
+                if kind == "ping":
+                    continue
+                if kind == "status":
+                    await status(event.get("text", ""))
+                elif kind == "text":
+                    yield ("\n\n" if wrote_text else "") + event.get("text", "")
+                    wrote_text = True
+                elif kind == "tool_start":
+                    await status(f"Running {event.get('summary') or event.get('name')}")
+                elif kind == "tool_end" and self.valves.show_tool_output:
+                    label = event.get("name") or "tool"
+                    if event.get("is_error"):
+                        label += " (failed)"
+                    yield f"\n\n<details>\n<summary>{label}</summary>\n\n{_fence(event.get('output', ''))}\n\n</details>\n"
+                elif kind == "error":
+                    yield ("\n\n" if wrote_text else "") + f"**{event.get('text', 'Error')}**"
+                    wrote_text = True
+                    await status("Stopped", done=True)
+                elif kind == "done":
+                    if event.get("subtype") == "error_max_turns":
+                        yield f"\n\n_Stopped after {event.get('turns')} steps (the limit). Send `continue` to go on._"
+                    seconds = event.get("seconds")
+                    await status(f"Done in {seconds} s" if seconds else "Done", done=True)
+        finally:
+            # A stop in the chat lands here; closing the connection makes the server end the task.
+            holder["closed"] = True
+            resp = holder.get("resp")
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass

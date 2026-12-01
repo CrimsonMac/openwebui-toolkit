@@ -1,0 +1,217 @@
+"""Tests for the PC Agent pipe and its server. Run: python tests/test_pc_agent.py
+
+The server runs on localhost with a fake agent command that prints Claude Code-style stream-json,
+so no model or real agent is involved.
+"""
+
+import asyncio
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+S = load("scripts/pc_agent_server.py", "pc_agent_server")
+P = load("functions/pc_agent.py", "pc_agent")
+S.Agent.ping_seconds = 0.2
+
+TMP = Path(tempfile.mkdtemp())
+WORK = TMP / "work"
+(WORK / "proj" / "src").mkdir(parents=True)
+(TMP / "outside").mkdir()
+LOG = TMP / "calls.jsonl"
+TOKEN = "t" * 32
+(TMP / "token").write_text(TOKEN + "\n")
+
+FAKE = TMP / "fake_agent.py"
+FAKE.write_text(textwrap.dedent(f"""
+    import json, os, sys, time
+    with open({str(LOG)!r}, "a") as f:
+        f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")
+    task = sys.argv[sys.argv.index("-p") + 1]
+    def out(e): print(json.dumps(e), flush=True)
+    out({{"type": "system", "subtype": "init", "session_id": "sess-1"}})
+    if task == "hang":
+        open({str(TMP / "hang.pid")!r}, "w").write(str(os.getpid()))
+        time.sleep(60)
+    out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Looking."}},
+        {{"type": "tool_use", "id": "t1", "name": "Bash", "input": {{"command": "ls -la"}}}}]}}}})
+    out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "t1",
+        "content": [{{"type": "text", "text": "file.txt"}}]}}]}}}})
+    out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Done: " + task}}]}}}})
+    out({{"type": "result", "subtype": "success", "num_turns": 2, "duration_ms": 1500, "session_id": "sess-1"}})
+"""))
+
+
+class FakeOllama(BaseHTTPRequestHandler):
+    loaded = []
+
+    def do_GET(self):
+        body = json.dumps({"models": [{"name": n} for n in self.loaded]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def serve(handler):
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+ollama = serve(FakeOllama)
+ARGS = S.argparse.Namespace(
+    host="127.0.0.1", port=0, token_file=str(TMP / "token"), root=[str(WORK)],
+    command=[sys.executable, str(FAKE)], max_mode="edit", state=str(TMP / "state.json"),
+    ollama_url=f"http://127.0.0.1:{ollama.server_address[1]}", model="big", min_free_gb=0, min_avail_mb=0,
+)
+S.Handler.agent, S.Handler.token = S.Agent(ARGS), TOKEN
+S.Handler.log_message = lambda *a: None
+server = serve(S.Handler)
+URL = f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def make_pipe(token=TOKEN, **valves):
+    pipe = P.Pipe()
+    pipe.valves = pipe.Valves(server_url=URL, token=token, **valves)
+    return pipe
+
+
+async def ask(pipe, text, chat="c1", mode="edit", stop_after=None):
+    statuses, out = [], []
+
+    async def emitter(event):
+        statuses.append(event["data"]["description"])
+
+    user = {"id": "u", "valves": pipe.UserValves(mode=mode)}
+    gen = pipe.pipe({"messages": [{"role": "user", "content": text}]}, __user__=user,
+                    __metadata__={"chat_id": chat}, __event_emitter__=emitter)
+    async for piece in gen:
+        out.append(piece)
+        if stop_after and stop_after in "".join(statuses):
+            break
+    if stop_after:
+        await gen.aclose()
+    return "".join(out), statuses
+
+
+def calls():
+    return [json.loads(l) for l in LOG.read_text().splitlines()] if LOG.exists() else []
+
+
+def test_commands_and_folders():
+    text, _ = asyncio.run(ask(make_pipe(), "/where"))
+    assert str(WORK) in text, text
+    text, _ = asyncio.run(ask(make_pipe(), "/ls"))
+    assert "proj/" in text, text
+    text, _ = asyncio.run(ask(make_pipe(), "/cd proj"))
+    assert str(WORK / "proj") in text and "now" in text, text
+    text, _ = asyncio.run(ask(make_pipe(), f"/cd {TMP / 'outside'}"))
+    assert "outside the allowed folders" in text, text
+    text, _ = asyncio.run(ask(make_pipe(), "/cd ../.."))
+    assert "outside the allowed folders" in text, text
+    text, _ = asyncio.run(ask(make_pipe(), "/where"))
+    assert str(WORK / "proj") in text, "a refused /cd must not change the folder"
+
+
+def test_task_streams_and_resumes_in_the_chosen_folder():
+    LOG.unlink(missing_ok=True)
+    pipe = make_pipe()
+    asyncio.run(ask(pipe, "/cd proj/src", chat="c2"))
+    text, statuses = asyncio.run(ask(pipe, "fix the bug", chat="c2", mode="full"))
+    assert "Looking." in text and "Done: fix the bug" in text, text
+    assert "<details>" in text and "file.txt" in text, "tool output shown in a collapsed section"
+    assert any("Running Bash: ls -la" in s for s in statuses), statuses
+    assert statuses[-1].startswith("Done"), statuses
+    first = calls()[-1]
+    assert first["cwd"] == str(WORK / "proj" / "src"), first
+    assert "--resume" not in first["argv"]
+    mode = first["argv"][first["argv"].index("--permission-mode") + 1]
+    assert mode == "acceptEdits", "full is capped to the server's max mode (edit)"
+    asyncio.run(ask(pipe, "and now the tests", chat="c2"))
+    second = calls()[-1]
+    assert second["argv"][second["argv"].index("--resume") + 1] == "sess-1", second
+    asyncio.run(ask(pipe, "/new", chat="c2"))
+    asyncio.run(ask(pipe, "again", chat="c2"))
+    assert "--resume" not in calls()[-1]["argv"], "/new starts a fresh session"
+    text, _ = asyncio.run(ask(make_pipe(show_tool_output=False), "quiet", chat="c2"))
+    assert "<details>" not in text
+
+
+def test_stop_in_the_chat_ends_the_agent():
+    pid_file = TMP / "hang.pid"
+    pid_file.unlink(missing_ok=True)
+    asyncio.run(ask(make_pipe(), "hang", chat="c3", stop_after="Working in"))
+    for _ in range(50):
+        if pid_file.exists():
+            break
+        time.sleep(0.1)
+    pid = int(pid_file.read_text())
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError("the agent process kept running after the chat stopped")
+    assert not S.Handler.agent.busy.locked()
+
+
+def test_memory_gate_wrong_token_and_tasks():
+    ARGS.min_free_gb = 10_000
+    FakeOllama.loaded = []
+    text, _ = asyncio.run(ask(make_pipe(), "do it", chat="c4"))
+    assert "Not starting" in text and "Close programs" in text, text
+    FakeOllama.loaded = ["big:latest"]
+    text, _ = asyncio.run(ask(make_pipe(), "do it", chat="c4"))
+    assert "Done: do it" in text, "a loaded model needs no free-RAM check"
+    ARGS.min_free_gb = 0
+    text, _ = asyncio.run(ask(make_pipe(token="wrong" * 4), "hi"))
+    assert "wrong token" in text, text
+
+    async def task_call():
+        out = []
+        async for piece in make_pipe().pipe({"messages": [{"role": "user", "content": "title"}]}, __task__="title_generation"):
+            out.append(piece)
+        return "".join(out)
+
+    before = len(calls())
+    assert asyncio.run(task_call()) == ""
+    assert len(calls()) == before, "background tasks never reach the agent"
+    text, _ = asyncio.run(ask(P.Pipe(), "hi"))
+    assert "not set up" in text
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            try:
+                fn()
+                print("ok   ", name)
+            except Exception as e:
+                failed += 1
+                print("FAIL ", name, type(e).__name__, e)
+    sys.exit(1 if failed else 0)
