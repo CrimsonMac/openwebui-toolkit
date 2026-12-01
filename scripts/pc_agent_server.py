@@ -229,9 +229,10 @@ class Agent:
             argv = list(self.args.command) + [
                 "-p", message,
                 "--output-format", "stream-json", "--verbose",
-                "--max-turns", str(max(1, min(int(max_turns or 40), 200))),
                 "--permission-mode", MODES[mode],
             ]
+            if int(max_turns or 0) > 0:
+                argv += ["--max-turns", str(int(max_turns))]  # 0 or missing = no step limit
             if session:
                 argv += ["--resume", session]
             emit({"type": "status", "text": f"Working in {folder} ({mode})", "folder": str(folder), "mode": mode})
@@ -400,7 +401,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 emit({"type": "text", "text": reply})
                 emit({"type": "done", "subtype": "command"})
                 return
-        self.agent.run(chat_id, message, default_folder, str(req.get("mode") or "edit"), req.get("max_turns") or 40, emit)
+        self.agent.run(chat_id, message, default_folder, str(req.get("mode") or "edit"), req.get("max_turns") or 0, emit)
 
 
 def main(argv=None):

@@ -1,7 +1,7 @@
 """
 title: PC Agent
 author: Crimson
-version: 1.1.0
+version: 1.2.0
 required_open_webui_version: 0.5.0
 description: A model entry that hands each message to a terminal coding agent running on your own computer (Claude Code pointed at a local model, for example) and streams back what it does - its replies, the commands it runs and their output. Each chat keeps its own agent session and working folder; pick the folder with /cd. Needs scripts/pc_agent_server.py running on that computer.
 """
@@ -42,7 +42,7 @@ class Pipe:
         server_url: str = Field("", description="Address of pc_agent_server.py, e.g. http://192.168.1.10:8765. Required.")
         token: str = Field("", description="The shared secret from the server's token file. Required.")
         default_folder: str = Field("", description="Folder a new chat starts in. Empty = the server's first allowed folder.")
-        max_turns: int = Field(40, description="Most agent steps per message.")
+        max_turns: int = Field(0, description="Most agent steps per message; 0 = no limit.")
         show_tool_output: bool = Field(True, description="Show each command and its output in a collapsed section.")
         connect_timeout: int = Field(15, description="Seconds to wait for the server to answer.")
 

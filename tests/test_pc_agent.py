@@ -151,6 +151,7 @@ def test_task_streams_and_resumes_in_the_chosen_folder():
     first = calls()[-1]
     assert first["cwd"] == str(WORK / "proj" / "src"), first
     assert "--resume" not in first["argv"]
+    assert "--max-turns" not in first["argv"], "no step limit by default"
     mode = first["argv"][first["argv"].index("--permission-mode") + 1]
     assert mode == "acceptEdits", "full is capped to the server's max mode (edit)"
     asyncio.run(ask(pipe, "and now the tests", chat="c2"))
@@ -161,6 +162,9 @@ def test_task_streams_and_resumes_in_the_chosen_folder():
     assert "--resume" not in calls()[-1]["argv"], "/new starts a fresh session"
     text, _ = asyncio.run(ask(make_pipe(show_tool_output=False), "quiet", chat="c2"))
     assert "<details>" not in text
+    asyncio.run(ask(make_pipe(max_turns=150), "limited", chat="c2"))
+    argv = calls()[-1]["argv"]
+    assert argv[argv.index("--max-turns") + 1] == "150", "a limit set in the valves is passed on"
 
 
 def test_stop_in_the_chat_ends_the_agent():

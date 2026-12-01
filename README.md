@@ -185,7 +185,7 @@ In a chat with PC Agent:
 | `/mode read-only`, `/mode edit`, `/mode full` | What the agent may do in this chat; overrides the user setting, up to the server's `--max-mode` |
 | anything else | A task for the agent. The chat's session continues across messages |
 
-Stopping the reply in the chat stops the agent on the computer. One task runs at a time.
+Stopping the reply in the chat stops the agent on the computer, and closing the tab does not: the reply runs on the Open WebUI server. One task runs at a time, with no step limit unless `max_turns` is set in the valves.
 
 **Permissions.** Each user picks a mode in the pipe's user settings or per chat with `/mode`, and the server's `--max-mode` caps it: `read-only` (look, no changes), `edit` (may change files, no commands), `full` (may run any command, no questions asked). Nobody is there to approve a step: a blocked step fails, and the chat says how many were blocked and which `/mode` would allow them. `edit` is the server default; allow `full` only for folders you can restore, such as git repositories.
 
