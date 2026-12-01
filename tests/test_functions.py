@@ -267,6 +267,28 @@ def test_steady_vision():
     assert run(F.inlet(dict(task), __metadata__={"task": "title_generation"})) == task
 
 
+
+def test_filters_leave_pc_agent_alone():
+    """PC Agent passes only the newest message to an agent on the computer: every filter hook must skip it."""
+    import ast
+    for path in sorted((ROOT / "functions").glob("*.py")):
+        tree = ast.parse(path.read_text())
+        cls = next((n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Filter"), None)
+        if cls is None:
+            continue
+        for fn in cls.body:
+            if getattr(fn, "name", "") in ("inlet", "outlet", "request"):
+                body = [b for b in fn.body if not (isinstance(b, ast.Expr) and isinstance(b.value, ast.Constant))]
+                first = ast.unparse(body[0]) if body else ""
+                assert first.startswith("if _is_pc_agent(body):"), f"{path.name}.{fn.name} does not skip PC Agent"
+    body = {"model": "pc_agent.pc-agent", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "a\n\n\n\nb"}]}
+    for name in ("date_context", "output_cleanup", "quick_answer"):
+        F = load(name).Filter()
+        for hook in ("inlet", "outlet"):
+            if hasattr(F, hook):
+                before = repr(body)
+                assert repr(run(getattr(F, hook)(body))) == before, f"{name}.{hook} changed a PC Agent request"
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

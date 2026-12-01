@@ -258,6 +258,11 @@ def _ollama_context(urls: list, names: list, timeout: float = 3.0) -> int:
     return 0
 
 
+def _is_pc_agent(body) -> bool:
+    """PC Agent hands only the newest message to an agent on the computer; chat filters have nothing to do there."""
+    return str((body or {}).get("model") or "").startswith("pc_agent.")
+
+
 class Filter:
     class Valves(BaseModel):
         priority: int = Field(0, description="Filter order; lower runs first.")
@@ -1198,6 +1203,8 @@ class Filter:
         __event_emitter__: Optional[Callable[[dict], Awaitable[None]]] = None,
     ) -> dict:
         """First request of a turn."""
+        if _is_pc_agent(body):
+            return body
         return await self._run(body, __user__, __metadata__, __model__, __request__, __event_emitter__)
 
     async def request(
@@ -1214,6 +1221,8 @@ class Filter:
         Without this hook nothing watches the context while the model works through tool
         calls, and one long turn can outgrow the context window.
         """
+        if _is_pc_agent(body):
+            return body
         return await self._run(body, __user__, __metadata__, __model__, __request__, __event_emitter__)
 
     def stream(self, event: Any, __metadata__: Optional[dict] = None) -> Any:
@@ -1228,6 +1237,8 @@ class Filter:
 
     async def outlet(self, body: dict, __metadata__: Optional[dict] = None) -> dict:
         """Fallback for backends that report usage only at the end of the turn."""
+        if _is_pc_agent(body):
+            return body
         if not self.valves.auto_calibrate:
             return body
         try:

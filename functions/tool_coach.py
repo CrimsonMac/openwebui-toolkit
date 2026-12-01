@@ -81,6 +81,11 @@ async def _maybe(value: Any) -> Any:
     return await value if inspect.isawaitable(value) else value
 
 
+def _is_pc_agent(body) -> bool:
+    """PC Agent hands only the newest message to an agent on the computer; chat filters have nothing to do there."""
+    return str((body or {}).get("model") or "").startswith("pc_agent.")
+
+
 class Filter:
     class Valves(BaseModel):
         priority: int = Field(20, description="Filter order; lower runs first.")
@@ -171,6 +176,8 @@ class Filter:
         __model__: Optional[dict] = None,
         __metadata__: Optional[dict] = None,
     ) -> dict:
+        if _is_pc_agent(body):
+            return body
         msgs = body.get("messages")
         meta = __metadata__ or body.get("metadata") or {}
         if not isinstance(msgs, list) or not msgs or meta.get("task"):

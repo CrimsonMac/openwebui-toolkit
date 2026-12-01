@@ -34,6 +34,11 @@ def _model_think(model: dict) -> bool:
     return False
 
 
+def _is_pc_agent(body) -> bool:
+    """PC Agent hands only the newest message to an agent on the computer; chat filters have nothing to do there."""
+    return str((body or {}).get("model") or "").startswith("pc_agent.")
+
+
 class Filter:
     class Valves(BaseModel):
         priority: int = Field(6, description="Filter order; lower runs first.")
@@ -64,6 +69,8 @@ class Filter:
     async def inlet(
         self, body: dict, __model__: Optional[dict] = None, __metadata__: Optional[dict] = None, __event_emitter__=None
     ) -> dict:
+        if _is_pc_agent(body):
+            return body
         msgs = body.get("messages")
         if not isinstance(msgs, list) or not msgs or (__metadata__ or {}).get("task"):
             return body

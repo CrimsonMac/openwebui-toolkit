@@ -174,6 +174,8 @@ python scripts/pc_agent_server.py --token-file ~/.config/pc-agent/token --root ~
 
 Then import the pipe, and in its valves set `server_url` (the computer's address and port 8765) and `token`.
 
+The toolkit's filters skip PC Agent chats: the agent keeps its own context on the computer, so trimming, memory, hints and output cleanup have nothing to do there.
+
 In a chat with PC Agent:
 
 | Message | Effect |

@@ -32,6 +32,11 @@ def _text(content: Any) -> str:
     return "" if content is None else str(content)
 
 
+def _is_pc_agent(body) -> bool:
+    """PC Agent hands only the newest message to an agent on the computer; chat filters have nothing to do there."""
+    return str((body or {}).get("model") or "").startswith("pc_agent.")
+
+
 class Filter:
     class Valves(BaseModel):
         priority: int = Field(
@@ -82,6 +87,8 @@ class Filter:
         __metadata__: Optional[dict] = None,
         __event_emitter__: Optional[Callable[[dict], Awaitable[None]]] = None,
     ) -> dict:
+        if _is_pc_agent(body):
+            return body
         try:
             meta = __metadata__ or {}
             msgs = body.get("messages")
