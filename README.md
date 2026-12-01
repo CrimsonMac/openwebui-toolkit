@@ -188,7 +188,7 @@ Stopping the reply in the chat stops the agent on the computer. One task runs at
 
 **Permissions.** Each user picks a mode in the pipe's user settings, and the server's `--max-mode` caps it: `read-only` (look, no changes), `edit` (may change files, no commands), `full` (may run any command, no questions asked). Nobody is there to approve a step, so `edit` is the server default; allow `full` only for folders you can restore, such as git repositories.
 
-**Memory.** With `--ollama-url`, `--model` and `--min-free-gb`, the server refuses a task while the model is not loaded and too little RAM is free to load it, and says so in the chat, instead of pushing the computer into swap. `--min-avail-mb` (1500) stops a running task when free RAM runs out.
+**Memory.** Off by default, so a task nobody is watching is never cut short by a brief spike. If you want them: with `--ollama-url`, `--model` and `--min-free-gb`, the server refuses a task while the model is not loaded and too little RAM is free to load it, and says so in the chat; `--min-avail-mb` stops a running task when free RAM falls below that.
 
 **Safety.** The server runs commands as your user. Keep the token secret, let only Open WebUI's machine reach the port, and never expose it to the internet. `--command` takes any wrapper, for example one that starts the agent in a memory-limited cgroup or points it at a local model.
 

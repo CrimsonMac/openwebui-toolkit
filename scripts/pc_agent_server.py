@@ -11,9 +11,9 @@ Options worth knowing:
   --root           folders the agent may work in (repeatable; default: your home folder)
   --max-mode       highest permission mode a chat may pick: read-only, edit, full (default: edit)
   --ollama-url / --model / --min-free-gb
-                   refuse to start when the model is not loaded and less RAM than this is free,
-                   so a remote task never pushes the computer into swap
-  --min-avail-mb   stop a running task when free RAM falls below this
+                   optional: refuse to start when the model is not loaded and less RAM than this is free
+  --min-avail-mb   optional: stop a running task when free RAM falls below this
+                   Both are off by default, so a short spike never ends a task nobody is watching.
 
 Chat commands, handled here without the agent:
   /help, /where, /cd PATH, /ls [PATH], /new (fresh session, same folder), /status
@@ -385,8 +385,8 @@ def main(argv=None):
     p.add_argument("--state", default="~/.local/state/pc-agent/chats.json")
     p.add_argument("--ollama-url", default="")
     p.add_argument("--model", default="")
-    p.add_argument("--min-free-gb", type=float, default=0, help="RAM needed to load the model; 0 = no check.")
-    p.add_argument("--min-avail-mb", type=int, default=1500, help="Stop a task below this much free RAM; 0 = off.")
+    p.add_argument("--min-free-gb", type=float, default=0, help="RAM needed to load the model; 0 = no check (default).")
+    p.add_argument("--min-avail-mb", type=int, default=0, help="Stop a task below this much free RAM; 0 = off (default).")
     args = p.parse_args(argv)
     args.command = shlex.split(args.command)
 
