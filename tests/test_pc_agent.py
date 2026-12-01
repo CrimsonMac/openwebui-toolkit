@@ -163,6 +163,7 @@ def test_task_streams_and_resumes_in_the_chosen_folder():
     text, statuses = asyncio.run(ask(pipe, "fix the bug", chat="c2", mode="full"))
     assert "Looking." in text and "Done: fix the bug" in text, text
     assert "<details>" in text and "file.txt" in text, "tool output shown in a collapsed section"
+    assert "<summary>Step 1 · Bash: ls -la</summary>" in text, "each section names its step and command"
     assert any("Step 1: Bash: ls -la" in s for s in statuses), statuses
     assert statuses[-1].startswith("Done"), statuses
     first = calls()[-1]
@@ -292,6 +293,10 @@ def _auto_continue():
     assert len(calls()) - before == 1, "0 turns auto-continue off"
     ARGS.auto_continue = 20
 
+    assert P._label(391, 'Bash: adb shell "ps -A | grep x" 2>&1', "Bash", "Exit code 1", True) == \
+        'Step 391 · Bash (failed, exit 1): adb shell "ps -A | grep x" 2>&1'
+    assert P._label(3, "", "Glob", "", True) == "Step 3 · Glob (failed)"
+    assert "‹" in P._label(4, "Bash: cat < in.txt", "Bash", "", False)
     for final, expect in [("All done: 11 files analysed.", None), ("Let me know if you need anything else.", None),
                           ("Should I also decompile the native code?", None), ("Next I'll extract the metadata.", "announcing"),
                           ("Now launching the IL2CPP dump:", "announcing")]:

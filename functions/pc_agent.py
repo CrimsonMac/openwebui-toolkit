@@ -1,7 +1,7 @@
 """
 title: PC Agent
 author: Crimson
-version: 1.3.0
+version: 1.4.0
 required_open_webui_version: 0.5.0
 description: A model entry that hands each message to a terminal coding agent running on your own computer (Claude Code pointed at a local model, for example) and streams back what it does - its replies, the commands it runs and their output. Each chat keeps its own agent session and working folder; pick the folder with /cd. Needs scripts/pc_agent_server.py running on that computer.
 """
@@ -27,6 +27,23 @@ def _text(content: Any) -> str:
 
 # Hints other filters append to the user message (Tool Coach); they name Open WebUI tools the agent does not have.
 HINT = re.compile(r"\s*\[Hint: these may fit this message:.*?\]\s*$", re.DOTALL)
+
+
+EXIT = re.compile(r"^\s*Exit code (\d+)")
+
+
+def _label(step: int, summary: str, name: str, output: str, failed: bool) -> str:
+    """'Step 12 · Bash (failed, exit 1): grep -r foo' - what ran, in which step, and how it ended."""
+    tool, _, detail = (summary or name or "tool").partition(": ")
+    status = ""
+    if failed:
+        code = EXIT.match(output or "")
+        status = f" (failed, exit {code.group(1)})" if code else " (failed)"
+    detail = " ".join(detail.split())
+    if len(detail) > 140:
+        detail = detail[:139] + "…"
+    # Only "<" can break the <summary> tag; a look-alike keeps redirects like 2>&1 readable.
+    return (f"Step {step} · {tool}{status}" + (f": {detail}" if detail else "")).replace("<", "‹")
 
 
 def _fence(text: str) -> str:
@@ -134,6 +151,7 @@ class Pipe:
         await status("Sending the task to the PC...")
         wrote_text = False
         steps = 0
+        started: dict = {}  # tool call id -> (step number, "Tool: what it does")
         try:
             while True:
                 event = await queue.get()
@@ -149,12 +167,12 @@ class Pipe:
                     wrote_text = True
                 elif kind == "tool_start":
                     steps += 1
+                    started[event.get("id")] = (steps, event.get("summary") or "")
                     await status(f"Step {steps}: {event.get('summary') or event.get('name')}")
                 elif kind == "tool_end" and self.valves.show_tool_output:
-                    label = event.get("name") or "tool"
-                    if event.get("is_error"):
-                        label += " (failed)"
+                    step, summary = started.pop(event.get("id"), (steps, ""))
                     output = event.get("output", "") or ""
+                    label = _label(step, summary, event.get("name") or "", output, bool(event.get("is_error")))
                     limit = max(self.valves.tool_output_chars, 0)
                     if len(output) > limit:
                         output = output[:limit].rstrip() + f"\n[... {len(output) - limit} more characters on the PC]"
