@@ -187,6 +187,8 @@ In a chat with PC Agent:
 
 Stopping the reply in the chat stops the agent on the computer, and closing the tab does not: the reply runs on the Open WebUI server. One task runs at a time, with no step limit unless `max_turns` is set in the valves.
 
+**Unattended runs.** Small models sometimes end a reply by announcing the next step instead of taking it, or stop on a backend hiccup. The server then sends "continue" by itself, in the same session: when the reply ends on an announcement ("Let me now…", "Next I'll…", a trailing colon), when there is no reply, on an error result, or when the agent process died (after a 30-second pause). A reply that reads as a final answer or asks a question ends the task. `--auto-continue` (20) caps the automatic continues per message, two continues in a row that run no tool end it, and each one is noted in the chat.
+
 **Permissions.** Each user picks a mode in the pipe's user settings or per chat with `/mode`, and the server's `--max-mode` caps it: `read-only` (look, no changes), `edit` (may change files, no commands), `full` (may run any command, no questions asked). Nobody is there to approve a step: a blocked step fails, and the chat says how many were blocked and which `/mode` would allow them. `edit` is the server default; allow `full` only for folders you can restore, such as git repositories.
 
 **Memory.** Off by default, so a task nobody is watching is never cut short by a brief spike. If you want them: with `--ollama-url`, `--model` and `--min-free-gb`, the server refuses a task while the model is not loaded and too little RAM is free to load it, and says so in the chat; `--min-avail-mb` stops a running task when free RAM falls below that.

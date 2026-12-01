@@ -30,6 +30,7 @@ def load(path, name):
 S = load("scripts/pc_agent_server.py", "pc_agent_server")
 P = load("functions/pc_agent.py", "pc_agent")
 S.Agent.ping_seconds = 0.2
+S.Agent.retry_seconds = 0.1
 
 TMP = Path(tempfile.mkdtemp())
 WORK = TMP / "work"
@@ -47,6 +48,13 @@ FAKE.write_text(textwrap.dedent(f"""
     task = sys.argv[sys.argv.index("-p") + 1]
     def out(e): print(json.dumps(e), flush=True)
     out({{"type": "system", "subtype": "init", "session_id": "sess-1"}})
+    behavior = open({str(TMP / "behavior")!r}).read().strip() if os.path.exists({str(TMP / "behavior")!r}) else ""
+    if task == "crash" or (behavior == "crash-once" and "--resume" not in sys.argv):
+        sys.exit(1)
+    if task == "announce" or behavior == "announce-forever":
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Found the files. Let me now run the analysis."}}]}}}})
+        out({{"type": "result", "subtype": "success", "num_turns": 1, "duration_ms": 500, "session_id": "sess-1"}})
+        sys.exit(0)
     if task == "hang":
         open({str(TMP / "hang.pid")!r}, "w").write(str(os.getpid()))
         time.sleep(60)
@@ -88,7 +96,7 @@ ollama = serve(FakeOllama)
 ARGS = S.argparse.Namespace(
     host="127.0.0.1", port=0, token_file=str(TMP / "token"), root=[str(WORK)],
     command=[sys.executable, str(FAKE)], max_mode="edit", state=str(TMP / "state.json"),
-    ollama_url=f"http://127.0.0.1:{ollama.server_address[1]}", model="big", min_free_gb=0, min_avail_mb=0,
+    ollama_url=f"http://127.0.0.1:{ollama.server_address[1]}", model="big", min_free_gb=0, min_avail_mb=0, auto_continue=20,
 )
 S.Handler.agent, S.Handler.token = S.Agent(ARGS), TOKEN
 S.Handler.log_message = lambda *a: None
@@ -227,6 +235,52 @@ def test_mode_per_chat_and_blocked_notice():
     assert "mode `read-only`" in text, text
     text, _ = asyncio.run(ask(pipe, "/mode sideways", chat="c6"))
     assert "Modes:" in text
+
+
+def test_auto_continue():
+    try:
+        _auto_continue()
+    finally:
+        (TMP / "behavior").write_text("")
+        ARGS.auto_continue = 20
+
+
+def _auto_continue():
+    behavior = TMP / "behavior"
+    behavior.write_text("")
+    before = len(calls())
+    text, statuses = asyncio.run(ask(make_pipe(), "announce", chat="c7"))
+    runs = calls()[before:]
+    assert len(runs) == 2, "an announcement without action is continued once"
+    assert runs[1]["argv"][runs[1]["argv"].index("-p") + 1] == S.CONTINUE_PROMPT
+    assert "--resume" in runs[1]["argv"], "the continue resumes the same session"
+    assert "Auto-continue 1" in text and "Done: " in text, text
+    assert statuses[-1].startswith("Done"), statuses
+
+    behavior.write_text("announce-forever")
+    before = len(calls())
+    text, _ = asyncio.run(ask(make_pipe(), "something", chat="c7"))
+    assert len(calls()) - before == 3, "two continues without progress end it"
+    assert "made no progress" in text, text
+
+    behavior.write_text("crash-once")
+    asyncio.run(ask(make_pipe(), "/new", chat="c8"))
+    before = len(calls())
+    text, _ = asyncio.run(ask(make_pipe(), "work", chat="c8"))
+    assert len(calls()) - before == 2 and "process ended without finishing" in text and "Done: " in text, text
+    behavior.write_text("")
+
+    ARGS.auto_continue = 0
+    before = len(calls())
+    asyncio.run(ask(make_pipe(), "announce", chat="c7"))
+    assert len(calls()) - before == 1, "0 turns auto-continue off"
+    ARGS.auto_continue = 20
+
+    for final, expect in [("All done: 11 files analysed.", None), ("Let me know if you need anything else.", None),
+                          ("Should I also decompile the native code?", None), ("Next I'll extract the metadata.", "announcing"),
+                          ("Now launching the IL2CPP dump:", "announcing")]:
+        why = S.continue_reason({"done": True, "subtype": "success", "last_text": final})
+        assert (why is None) if expect is None else (expect in why), (final, why)
 
 
 def test_only_chat_messages_reach_the_pc_and_hints_are_stripped():

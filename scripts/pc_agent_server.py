@@ -12,6 +12,9 @@ Options worth knowing:
   --max-mode       highest permission mode a chat may pick: read-only, edit, full (default: edit)
   --ollama-url / --model / --min-free-gb
                    optional: refuse to start when the model is not loaded and less RAM than this is free
+  --auto-continue  when the agent stops early (it announced its next step instead of taking it, gave no
+                   reply, hit an error or its process died), send "continue" automatically, up to this
+                   many times per message (default 20; 0 = off). Two continues without progress end it.
   --min-avail-mb   optional: stop a running task when free RAM falls below this
                    Both are off by default, so a short spike never ends a task nobody is watching.
 
@@ -25,6 +28,7 @@ import hmac
 import http.server
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -46,6 +50,37 @@ HELP = (
 
 # Tool results that mean the permission mode refused a step; nobody is there to approve it.
 BLOCKED = ("requires approval", "was blocked", "haven't granted", "permission to use")
+
+
+# Auto-continue: small models often end a reply by announcing the next step instead of taking it.
+CONTINUE_PROMPT = (
+    "Continue the task. Do the next step now with a tool call; do not describe it first. "
+    "If the whole task is finished, reply with a short final report instead."
+)
+ANNOUNCE = re.compile(
+    r"\b(let me|let's|i'll|i will|i am going to|i'm going to|going to|next,? i|now i|i need to|"
+    r"launching|starting|proceeding|moving on)\b"
+)
+NOT_ANNOUNCE = re.compile(r"\b(let me know|if you|would you like|do you want|should i|anything else)\b")
+
+
+def continue_reason(info):
+    """Why a finished run should be continued automatically, or None when it really ended."""
+    if not info.get("done"):
+        return "the agent process ended without finishing"
+    if info.get("subtype") not in ("success", "error_max_turns"):
+        return f"the run ended with {info.get('subtype') or 'an error'}"
+    text = (info.get("last_text") or "").strip()
+    if not text:
+        return "the agent ended without a reply"
+    tail = text[-400:].lower()
+    sentences = [x for x in re.split(r"(?<=[.!?])\s+", tail) if x.strip()]
+    last = sentences[-1] if sentences else tail
+    if last.rstrip().endswith("?") or NOT_ANNOUNCE.search(last):
+        return None
+    if last.rstrip().endswith(":") or ANNOUNCE.search(last):
+        return "the agent stopped after announcing its next step"
+    return None
 
 
 def mem_available_mb():
@@ -102,6 +137,7 @@ class State:
 
 class Agent:
     ping_seconds = 5  # how often a running task checks memory and whether the chat is still listening
+    retry_seconds = 30  # pause before continuing after the agent process ended without a result
 
     def __init__(self, args):
         self.args = args
@@ -225,18 +261,46 @@ class Agent:
             if gate:
                 emit({"type": "error", "text": gate})
                 return
-            session = self.state.get(chat_id).get("session_id")
-            argv = list(self.args.command) + [
-                "-p", message,
-                "--output-format", "stream-json", "--verbose",
-                "--permission-mode", MODES[mode],
-            ]
-            if int(max_turns or 0) > 0:
-                argv += ["--max-turns", str(int(max_turns))]  # 0 or missing = no step limit
-            if session:
-                argv += ["--resume", session]
             emit({"type": "status", "text": f"Working in {folder} ({mode})", "folder": str(folder), "mode": mode})
-            self._stream(argv, folder, chat_id, emit, mode)
+            prompt, auto, stalls, seconds, info = message, 0, 0, 0, {}
+            while True:
+                session = self.state.get(chat_id).get("session_id")
+                argv = list(self.args.command) + [
+                    "-p", prompt,
+                    "--output-format", "stream-json", "--verbose",
+                    "--permission-mode", MODES[mode],
+                ]
+                if int(max_turns or 0) > 0:
+                    argv += ["--max-turns", str(int(max_turns))]  # 0 or missing = no step limit
+                if session:
+                    argv += ["--resume", session]
+                info = self._stream(argv, folder, chat_id, emit, mode)
+                seconds += info.get("seconds") or 0
+                if info.get("stopped"):
+                    emit({"type": "error", "text": f"Task stopped: {info['stopped']}."})
+                    return
+                why = continue_reason(info)
+                if not why or self.args.auto_continue <= 0:
+                    break
+                # An automatic continue that ran no tool made no progress; two of those in a row end it.
+                stalls = stalls + 1 if auto and info.get("done") and not info.get("tools") else 0
+                if stalls >= 2:
+                    emit({"type": "text", "text": "_Not continuing: the last two automatic continues made no progress._"})
+                    break
+                if auto >= self.args.auto_continue:
+                    emit({"type": "text", "text": f"_Not continuing: reached {auto} automatic continues. Send `continue` to go on._"})
+                    break
+                auto += 1
+                emit({"type": "text", "text": f"_Auto-continue {auto}: {why}._"})
+                emit({"type": "status", "text": f"Auto-continue {auto}"})
+                if not info.get("done"):
+                    time.sleep(self.retry_seconds)  # a crash or a backend hiccup: give it a moment
+                prompt = CONTINUE_PROMPT
+            if info.get("done"):
+                emit({"type": "done", "subtype": info.get("subtype"), "turns": info.get("turns"), "seconds": seconds})
+            else:
+                tail = info.get("stderr") or ""
+                emit({"type": "error", "text": "The agent ended without a result." + (f"\n{tail}" if tail else "")})
         finally:
             self.busy.release()
 
@@ -269,6 +333,7 @@ class Agent:
 
         threading.Thread(target=watch, daemon=True).start()
         names, done, blocked = {}, False, 0
+        info = {"done": False, "tools": 0, "last_text": ""}
         try:
             for line in proc.stdout:
                 try:
@@ -281,8 +346,11 @@ class Agent:
                 elif kind == "assistant":
                     for block in (event.get("message") or {}).get("content") or []:
                         if block.get("type") == "text" and block.get("text", "").strip():
+                            info["last_text"] = block["text"]
                             ok = emit({"type": "text", "text": block["text"]})
                         elif block.get("type") == "tool_use":
+                            info["tools"] += 1
+                            info["last_text"] = ""
                             names[block.get("id")] = block.get("name")
                             ok = emit({"type": "tool_start", "id": block.get("id"), "name": block.get("name"),
                                        "summary": tool_summary(block.get("name"), block.get("input"))})
@@ -311,8 +379,8 @@ class Agent:
                             f"Send `/mode {nxt}` and repeat the task if it should be allowed._")})
                     if event.get("session_id"):
                         self.state.update(chat_id, session_id=event["session_id"])
-                    emit({"type": "done", "subtype": event.get("subtype"), "turns": event.get("num_turns"),
-                          "seconds": round((event.get("duration_ms") or 0) / 1000)})
+                    info.update(done=True, subtype=event.get("subtype"), turns=event.get("num_turns"),
+                                seconds=round((event.get("duration_ms") or 0) / 1000))
                 if stop.is_set():
                     break
         finally:
@@ -324,10 +392,10 @@ class Agent:
                 os.killpg(proc.pid, signal.SIGKILL)
             stderr = (proc.stderr.read() or "").strip() if proc.stderr else ""
         if reason and reason[0] != "finished":
-            emit({"type": "error", "text": f"Task stopped: {reason[0]}."})
-        elif not done:
-            lines = [l for l in stderr.splitlines() if "unrecognized_model" not in l]
-            emit({"type": "error", "text": "The agent ended without a result." + (f"\n{clip(chr(10).join(lines[-5:]), 800)}" if lines else "")})
+            info["stopped"] = reason[0]
+        lines = [l for l in stderr.splitlines() if "unrecognized_model" not in l]
+        info["stderr"] = clip("\n".join(lines[-5:]), 800) if lines else ""
+        return info
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -416,6 +484,8 @@ def main(argv=None):
     p.add_argument("--ollama-url", default="")
     p.add_argument("--model", default="")
     p.add_argument("--min-free-gb", type=float, default=0, help="RAM needed to load the model; 0 = no check (default).")
+    p.add_argument("--auto-continue", type=int, default=20,
+                   help="Continue automatically up to this many times when the agent stops early; 0 = off.")
     p.add_argument("--min-avail-mb", type=int, default=0, help="Stop a task below this much free RAM; 0 = off (default).")
     args = p.parse_args(argv)
     args.command = shlex.split(args.command)
