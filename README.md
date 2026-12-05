@@ -104,6 +104,7 @@ Model setups to copy: what to attach, a system prompt, parameters, and the reaso
 
 | Preset | For |
 |---|---|
+| [qwen4](presets/qwen4.md) | Running Qwen4-35B-A3B on a 12 GB card: which file, Modelfiles, measured speed and memory, thinking levels and the Open WebUI settings |
 | [security-analyst](presets/security-analyst.md) | Authorized testing, CTFs, vulnerability triage and incident response, using the security tools, skills and knowledge here |
 | [vision](presets/vision.md) | Consistent answers about images, with the measurements behind the settings |
 | [web-investigator](presets/web-investigator.md) | Inspecting websites with the Web Inspector tool, and what to do about the code interpreter having no network |

@@ -49,6 +49,7 @@ What such measurements commonly show on a card that cannot hold the whole model:
 - `num_batch 2048` instead of 512 roughly doubles prompt processing speed, as long as the context is not so large that the bigger buffers push weights off the GPU.
 - A context far larger than needed costs speed even when it is empty, because its cache takes VRAM away from the weights.
 - When speeds swing wildly between runs, the part of the model on the CPU is being paged in and out of the file cache. `PARAMETER use_mmap false` loads it into memory properly: slower to load, then fast and steady. It needs enough free RAM for everything that is not on the GPU.
+- Exception: models with a huge per-layer embedding table (Qwen4, `per_layer_token_embd.weight` of about 12 GB) need `PARAMETER use_mmap true`. With mmap on, llama.cpp reads that table from disk on demand instead of holding it in RAM; the log line `lazy read enabled` confirms it. With `use_mmap false`, or with mmap left unset on a model larger than free RAM (Ollama then turns it off), the whole table has to fit in RAM.
 - Re-reading a long conversation takes minutes. Keep the history small enough to re-read in the time you are willing to wait, and avoid anything that changes early messages.
 
 ## When the whole machine freezes
