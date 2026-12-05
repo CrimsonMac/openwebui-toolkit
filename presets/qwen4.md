@@ -64,11 +64,13 @@ RTX 4070 SUPER 12 GB with about 2 GB used by the desktop, Ryzen 5 7600, Ollama s
 |---|---|---|
 | Load, from disk / already cached | 105 s / 15-25 s | about 35 s |
 | Split CPU/GPU | 66/34 (`-fast`: 63/37) | |
-| Reading a 10k-token prompt | 1200-1300 tokens/s | 2300-2850 tokens/s |
+| Reading a 10k-token prompt | about 1820 tokens/s; 900-1300 on the first prompts after a load | 2300-2850 tokens/s |
 | Writing | 38-40 tokens/s | 40-50 tokens/s |
 | Ollama service memory, peak | 19.4 GB, about 16.5 GB of it file cache that can be dropped | 19.3 GB over long chats |
 
-Checked once each and working: thinking on, off, `low` and `high`; a tool call and the answer after the tool result; reading the colours of a simple test image.
+Reading is slower mainly because of the memory mapping that the embedding table needs: the weights that stay in RAM are read from disk on first use after a load, and they cannot sit in the pinned memory that makes copies to the GPU fast, which Qwen3.6 gets with `use_mmap false`. The GPU holds about as much of either model (4.4 vs 4.5 GB). `num_batch 4096` measured the same as 2048 once warm.
+
+Checked once each and working: thinking on, off, `low` and `high`; a tool call and the answer after the tool result; reading the colours of a simple test image; a short Claude Code task through [PC Agent](../README.md#pc-agent-in-detail) (Claude Code pointed at the Ollama model), answered correctly in 5 steps.
 
 ## Thinking levels
 
@@ -86,7 +88,7 @@ Same setup as the Qwen3.6 entries:
 | Capabilities | Vision on for `qwen4-uncensored` and `-vision`, off for `-fast` |
 | `-fast` only | Think: Off. A Modelfile cannot switch thinking off, so it has to be set here |
 
-If the Context Trim or Cache Watch valve `read_tokens_per_second` was set from a Qwen3.6 measurement, note that Qwen4 reads about half as fast: time estimates will be optimistic, and Context Trim's `max_reread_seconds` cap (if used) keeps twice as much history as intended.
+If the Context Trim or Cache Watch valve `read_tokens_per_second` was set from a Qwen3.6 measurement, note that Qwen4 reads about a quarter slower, and half as fast right after a load: time estimates will be optimistic, and Context Trim's `max_reread_seconds` cap (if used) keeps twice as much history as intended.
 
 ## Things to know
 
