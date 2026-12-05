@@ -25,7 +25,7 @@ ollama pull hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:IQ4_XS
 
 ## Modelfiles
 
-Three entries from one download: the main one, a `-vision` copy for image chats (same model, gets the Steady Vision filter), and a text-only `-fast` without the image projector, which leaves about 1 GB more VRAM for weights.
+Three entries from one download: the main one, a `-vision` copy for image chats (same model, gets the Steady Vision filter), and `-fast` for quick answers: no thinking, text only (no image projector, which leaves about 1 GB more VRAM for weights).
 
 ```
 FROM hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:IQ4_XS
@@ -44,7 +44,7 @@ ollama create qwen4-uncensored -f Modelfile
 ollama create qwen4-uncensored-vision -f Modelfile
 ```
 
-For `-fast`, replace the `FROM` line with the path of the model file alone, which this prints:
+For `-fast`, use Qwen's non-thinking sampling (`temperature 0.7`, `top_p 0.8`, `presence_penalty 1.5`; the rest as above) and replace the `FROM` line with the path of the model file alone, which this prints:
 
 ```
 ollama show hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:IQ4_XS --modelfile | awk '/^FROM/{print $2; exit}'
@@ -53,7 +53,7 @@ ollama show hf.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:IQ4_XS --modelfile | 
 Why these values:
 
 - `use_mmap true` is required, and has to be written out. Without mmap the 12 GB table is loaded into RAM. Ollama turns mmap off by itself when the file is larger than free RAM, which it always is here. Check the log after loading: `journalctl -u ollama | grep "lazy read enabled"`.
-- Sampling is Qwen's recommendation for thinking mode. Unlike Qwen3.6, Qwen4 is meant to run without a presence penalty.
+- Sampling is Qwen's recommendation for thinking mode: unlike Qwen3.6, Qwen4 is meant to think without a presence penalty. Without thinking (`-fast`), Qwen recommends the presence penalty of 1.5 again.
 - The cache is small for this architecture: 131072 tokens take about 1.7 GB of VRAM at q8_0. Doubling the context would push about 2 GB of weights from the GPU to RAM, which does not fit under a 21 GiB limit.
 
 ## Measured
@@ -84,6 +84,7 @@ Same setup as the Qwen3.6 entries:
 | Filters | The ones the Qwen3.6 entries use. Steady Vision on the `-vision` entry |
 | Tools, skills, knowledge | As on the matching Qwen3.6 entry |
 | Capabilities | Vision on for `qwen4-uncensored` and `-vision`, off for `-fast` |
+| `-fast` only | Think: Off. A Modelfile cannot switch thinking off, so it has to be set here |
 
 If the Context Trim or Cache Watch valve `read_tokens_per_second` was set from a Qwen3.6 measurement, note that Qwen4 reads about half as fast: time estimates will be optimistic, and Context Trim's `max_reread_seconds` cap (if used) keeps twice as much history as intended.
 
