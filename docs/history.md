@@ -1,0 +1,171 @@
+# History
+
+All work on the toolkit in date order. Each entry lists the commits, what changed, why, and how it was verified. "Live" means it was checked against the real model or the real Open WebUI install; "unit" means only the stubbed tests in `tests/`.
+
+## 2026-11-10: Repository start, Context Trim rewrite, first extensions
+
+**Commits:** `c9403e2`, `0b4a295`, `2784679`, `6bade7d`
+
+- **Context Trim** (`functions/context_trim.py`) replaced an older single-file trim filter:
+  - Old turns are folded into a running summary instead of being deleted.
+  - The cut point stays put between trims, so Ollama's prompt cache holds.
+  - Images count toward the budget, and the budget follows `num_ctx`.
+- **Repository made public** so extensions can be imported by link. The history was rebuilt to remove personal details and example locations.
+- **Skills moved to `skills/<name>/SKILL.md`.** The first import by folder link failed because the importer looks for a `SKILL.md` in each folder; flat files are not found. `tests/check_repo.py` now enforces the layout.
+- **Added:**
+  - 21 skills, 10 of them with helper scripts.
+  - Tools: calculator and time, text utilities, notes, web reader, Wikipedia, Ollama status.
+  - Functions: date context, output cleanup, handoff brief, second opinion.
+  - The prompt set.
+- **Ollama tuning** on the owner's machine:
+  - Open WebUI had been sending `num_ctx` 262144 with batch 512, which read prompts at 120–170 tokens/s, so a 96k-token chat took about 9 minutes to start.
+  - qwen3.6 got `num_batch 2048` and `use_mmap false` at 131072 context. Measured 2300–2850 tokens/s reading and 40–51 tokens/s writing.
+  - gemma4 got `num_batch 2048` and a 65536 context.
+  - The details are in [decisions.md](decisions.md).
+- **Added for speed:**
+  - **Cache Watch:** warns when an early change forces a full re-read.
+  - **Quick Answer:** a switch that turns thinking off.
+  - `ollama_bench.py` and `ollama_prewarm.py` in the ollama-tuning skill.
+- **Context Trim changes:** summaries are written by the chat's own model with thinking off, reusing the chat's load options so Ollama does not reload. Added the `max_reread_seconds` cap.
+- **Verified:** unit tests. The summary prompt was checked live on qwen: a 3,200-token chunk was summarised in 5 s and kept every planted fact.
+- **Declined:** the owner did not want a login service that preloads the model.
+
+## 2026-11-11: Memory, tool use, vision, security, knowledge
+
+**Commits:** `b1e5b24`, `17bb5eb`, `e9a36aa`, `1e4d56f`, `ea1e161`
+
+The owner asked for five things:
+1. Steadier vision answers.
+2. Better security work.
+3. Memory saved on its own, with a separate memory per project.
+4. Smoother tool and skill use.
+5. Knowledge files to import.
+
+What was built:
+- **Auto Memory + memory tool:**
+  - Saves lasting facts after 2 idle minutes, and immediately on `/remember`.
+  - Chats in a folder get that folder's project memory.
+  - The extraction rules were tightened after a live check: it saved a passing confusion, and an update used a made-up id.
+- **Tool Coach:** adds short usage rules and hints naming the tools and skills that match the message.
+- **Steady Vision 1.0:** sets temperature 0.2 and presence penalty 0 while an image is in recent messages.
+  - Measured on qwen: agreement between repeated answers rose from 0.35–0.49 to 0.74–0.87.
+  - Superseded on 2026-11-12, see below.
+- **Security:** `sec_tools.py` (CVE lookup, CVSS, hash id, decoding, JWT, subnets), seven security skills and the `security-analyst` preset.
+- **Knowledge:** eight reference sheets in `knowledge/`, plus `scripts/upload_knowledge.py`.
+- **Context Trim 2.2:**
+  - Shortens old tool results before folding turns.
+  - Summaries record the work done (tools, results, failures, state), sized 1200–3000 tokens.
+  - Safer calibration, and a one-time notice when Open WebUI's built-in compaction has cut the chat.
+- **Constant forgetting found:** the owner reported compaction every 1–2 messages. The cause was Open WebUI's own context compaction (80k threshold, keeps 40 %), not this filter. It has to be switched off; see [open-webui-internals.md](open-webui-internals.md).
+- **gemma4 raised to a 131072 context.** Measured 2146 tokens/s reading and 36.6 tokens/s writing, with VRAM full.
+- **qwen kept at 131072.** A probe at 196608 left 3 GB of RAM and pushed 6 GB into swap.
+- **Incident:** three model benchmarks ran at once for about an hour and made the machine unusable. Since then model tests run one at a time, short, and are cleaned up afterwards.
+
+## 2026-11-12: Seamless memory, Context Trim 3.0, RAM wall, Web Inspector, vision fix
+
+**Commits:** `69519eb`, `080f8c2`, `1ada6b9`
+
+- **Chat History tool + archive:** Context Trim keeps everything it shortens or removes on disk. `tools/chat_history.py` lets the model search it and read any earlier message by number.
+- **Hard freezes explained:**
+  - qwen holds about 17 GB of RAM after loading.
+  - On top of that, llama-server keeps saved prompt states up to 8 GB. A new one is stored whenever a request starts very differently: a side request, or a chat changed by a trim.
+  - Model weights don't compress, so zram swap frees nothing.
+- **Unloading guard tried and removed:** a first guard unloaded models below 2 GB free. It ejected the model mid-answer three times in 30 minutes. The owner wants a wall, not an eject.
+- **Context Trim 3.0, the fix for "forgets what it did and stops mid-answer":**
+  - Open WebUI 0.13 runs a filter's `request` hook, not `inlet`, on every tool round. Trim 2.x was therefore skipped inside agent loops, the prompt passed 131072 tokens, and Ollama silently dropped the oldest messages, leaving 100–300 tokens for the reply.
+  - 3.0 implements `request` and `stream`, keys its state by message content, keeps the current request pinned, and asks Ollama for the context size.
+  - Token estimates are content-aware: about 4 bytes per token for prose and code, about 1.5 for JSON, logs and numbers.
+- **RAM wall:** `ollama_ram_wall.py` replaces the guard. It checks and plans a fixed kernel memory limit on the Ollama service that Ollama never reaches; it never unloads anything.
+  - Measured: worst case 19.6 GB against a 21 GiB wall; the peak over two long runs was 19.3 GB.
+- **Live checks** through a harness that imitates Open WebUI's tool loop, on qwen3.6:
+  - 40 items with a forced small budget: 40/40 correct.
+  - 50 items at the real 131k context with thinking on: 49/50, largest prompt 109,577 tokens, no cut-off replies.
+  - Details in [testing.md](testing.md).
+- **Steady Vision 1.2:** the vision model was still thinking in circles.
+  - With thinking on, no sampling setting fixed it (0 of 3 answers within 2500 tokens). With thinking off it answered 2 of 2, in 2–9 s.
+  - The filter now sends `think=false` while an image is in play. It shows a notice when the model's Advanced Params force thinking back on, because those win over filters.
+- **Web Inspector tool + website-analysis skill + web-investigator preset.** Code run in the browser (Pyodide) has no sockets or TLS, so network work belongs in a tool, which runs on the server.
+  - Custom requests with cookies kept per chat.
+  - Site profile: stack, TLS certificate, security headers, how missing pages are answered.
+  - Soft-404 detection, page source search and structure.
+
+## 2026-11-30 to 2026-12-01: Consistency sweep, server audit, PC Agent
+
+**Commits:** `9abcfc6`, `83a7583`, `955543e`, `9e1542e`, `9284edc`, `1a3002c`, `11798ca`, `6336877`, `e9540ff`, `b8d9a64`, `0b348ea`, `64b9366`, `f0c761f`
+
+- **Repo sweep** (`9abcfc6`):
+  - README tables, headers, versions and named tools all matched.
+  - The security-analyst and web-investigator presets did not attach the Chat History tool that Context Trim relies on; fixed.
+  - The extension-author skill now documents the `request` hook.
+- **Audit of the live Open WebUI install** (no repo change):
+  - 17 of the 20 functions and tools were installed (Cache Watch and Quick Answer were then added). But no model had any tool attached, so no toolkit tool had ever been called. 886 tool calls in the chat history all went to built-in tools.
+  - Tools are now attached to the chat models.
+  - Tool search is off: it hid tool descriptions behind a 400-character cut and added an extra hop that local models handle poorly.
+  - Also fixed: an outdated Steady Vision, Think forced on in the vision models, dead connections, the missing `pip`, and knowledge search settings.
+  - The embedding model was switched to a stronger one.
+  - Deployment details are kept privately, outside the repo.
+- **PC Agent:**
+  - `functions/pc_agent.py` is a pipe that adds a "PC Agent" model to Open WebUI. `scripts/pc_agent_server.py` runs on the owner's computer.
+  - Each message becomes a task for a terminal coding agent (Claude Code pointed at the local Ollama model) in a per-chat folder and session.
+  - Built so tasks can be run from a phone and left unattended overnight.
+- **PC Agent changes, in order:**
+  - **`955543e`:** memory checks are off by default. The owner wants no gates or watchdogs that stop their own unattended work.
+  - **`9e1542e` (1.1):**
+    - Only messages typed in a chat reach the computer. Background calls from Auto Memory, summaries and actions would otherwise have started agent runs.
+    - Tool Coach hints are stripped from tasks.
+  - **`9284edc`:** `/mode read-only|edit|full` per chat, and a notice counting blocked steps. In edit mode the model had retried a blocked command about 20 times, and then made up a result.
+  - **`1a3002c`:** no step limit by default; `max_turns` sets one.
+  - **`11798ca`:** auto-continue when the agent stops early: an announced step it did not take, no reply, an error, or a crashed process. It is capped per message and ends after two continues without progress.
+  - **`6336877`:**
+    - Tasks queue instead of being refused.
+    - Crash retries back off up to 10 minutes.
+    - Progress means a successful step.
+    - Tools that wait for a person are disabled.
+    - The continue prompt points at `PROGRESS.md`.
+    - The server stops its agent on shutdown.
+    - Output previews are short.
+  - **`e9540ff` (1.4), `b8d9a64` (1.4.1):** each collapsed section shows `Step N · Tool (exit code): command`. An exit code with no output is labelled as such, not as failed.
+  - **`0b348ea` (1.5):**
+    - Messages sent while a task runs reach the agent after its current step.
+    - "pause" makes it wrap up and document; `/stop` ends it at once.
+    - Needs Open WebUI's Message queue setting turned off.
+  - **`64b9366`:** every toolkit filter skips PC Agent chats. Trimming, memory, hints, cache warnings and output cleanup were acting on agent chats where they only did harm. `tests/test_functions.py` checks every filter hook for this.
+  - **`f0c761f`:** an overnight run made 1,218 tool calls, 242 of them the same blocked approach. Context compaction erased its memory of failing 13 times.
+    - The server now detects repeated failures and tells the agent to stop, record them under "Failed approaches - do not retry" in `PROGRESS.md`, and pick a different approach.
+    - Failures are kept per chat and added to every auto-continue.
+    - The agent gets a notes nudge after 25 steps without updating its notes, and is told to re-read them after each context summary.
+    - Pause wrap-up was cut from 30 steps to 8.
+- **Verified:**
+  - Unit tests with a fake agent.
+  - A real task from the installed pipe through the agent to qwen answered correctly in 38 s.
+  - Phone use was confirmed by the owner.
+  - The auto-continue and stuck-detection behaviour has not yet been seen on a real overnight run.
+
+## 2026-12-05: Qwen4
+
+**Commits:** `f53148d`, `61a8a82`, `aa96247`
+
+- **New model:** Qwen4-35B-A3B (an uncensored community GGUF, AD-IQ4_XS quant), added as three Ollama models: main, `-vision` and `-fast`. See [presets/qwen4.md](../presets/qwen4.md).
+- **Needs Ollama 0.40.21 or later:** 0.40.19 fails with `unknown pre-tokenizer type: 'qwen4'`.
+- **`use_mmap true` is required:** the 12 GB per-layer embedding table is then read from disk on demand. This is the opposite of qwen3.6's `use_mmap false`; the ollama-tuning skill notes the exception.
+- **Measured:**
+  - Writing: 38–40 tokens/s.
+  - Warm prompt reading: about 1820 tokens/s. The first prompt after a load runs at 900–1300.
+  - Load: 105 s cold, 15–25 s warm.
+  - Memory peak: 19.4 GB.
+  - Slower reading than qwen3.6 most likely comes from memory-mapped weights that cannot be pinned (not confirmed).
+- **Thinking levels:** the chat template accepts `xhigh`, `high`, `low` and `off`. `medium`, which Open WebUI's Think control can produce, makes the template throw.
+- **`-fast` means no thinking,** matching qwen3.6-fast: temperature 0.7, top_p 0.8, presence penalty 1.5. Think must be set to Off on its Open WebUI entry.
+- **PC Agent moved to Qwen4.** A short agent task passed in 5 steps and 38 s.
+
+## 2026-12-11: GPU unlock review (no change)
+
+- **Reviewed** a popular kernel module that removes the GeForce half-rate limit on FP16/BF16/TF32 math with FP32 accumulation.
+- **Not adopted.** Quantized GGUF weights run in llama.cpp's INT8 kernels, which it does not touch; only FlashAttention prompt reading gains. Reported gains for quantized llama.cpp are 0–17 %, mostly at long context. Generation speed is unchanged. Much of each model also runs on the CPU here.
+- **Unquantized models are not an option either:** BF16 qwen 35B is about 70 GB and gemma 26B about 52 GB, more than 12 GB VRAM plus the RAM wall. Generation would also be about 3.5× slower even if they fitted.
+- **Worth revisiting** only for FP16/BF16 work: image generation, fine-tuning, unquantized inference servers.
+
+## 2026-12-20: Project docs
+
+- Added `docs/`, documenting everything from the start of the project.
+- Every change now updates them; see [README.md](README.md).

@@ -251,3 +251,7 @@ for t in tests/test_*.py tests/check_repo.py; do python "$t" || break; done
 ```
 
 `tests/check_repo.py` verifies that every skill, function, tool and prompt has the shape Open WebUI's importers expect.
+
+## Project docs
+
+[docs/](docs/README.md) has the project's history, the design decisions and their reasons, notes on how Open WebUI and Ollama behave internally, the verification status of every extension, open items and live test results.

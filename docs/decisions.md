@@ -1,0 +1,55 @@
+# Decisions
+
+Rules the code and setup depend on, with the reason for each. Change one only on purpose, and record the change here.
+
+## Repository
+
+1. **One self-contained file per extension.** Each one is pasted or imported into Open WebUI on its own, so there are no shared helper modules. Use only the standard library and pydantic unless there is a strong reason.
+2. **Skills live in `skills/<name>/SKILL.md`,** with optional `scripts/` beside them. Open WebUI's importer only finds that layout; flat `.md` files failed to import. `tests/check_repo.py` enforces it.
+3. **Python 3.11-safe f-strings:** no backslashes or reused quotes inside f-string expressions. Open WebUI may run on 3.11, and `check_repo.py` flags them.
+4. **Skills and tool docstrings are short, concrete and explicit,** because small local models read them. Long or vague text gets ignored or misread.
+5. **Public repo, one author:** no personal or machine-specific details in tracked files, and no attribution lines.
+
+## Context and memory
+
+6. **Context Trim summarises; it never just deletes.** Removed content is also archived on disk and reachable through the Chat History tool. A model that cannot see what it did earlier repeats work and loops.
+7. **The cut point stays fixed between trims.** Moving the window every turn changes the start of the prompt, which forces Ollama to re-read the whole chat.
+8. **Trim on every tool round (`request` hook), not only on `inlet`.** Open WebUI runs only `request` on tool rounds. Without it a long agent turn overflows `num_ctx`, and Ollama silently drops the oldest messages.
+9. **Shorten old tool results before folding turns.** Tool output is the bulk of agent context, while the messages written by the user and the model carry the intent.
+10. **Content-aware token estimates:** about 4 bytes per token for prose and code, about 1.5 for JSON, logs and numbers. A flat ratio under-counted tool output by half, so trims fired too late.
+11. **Open WebUI's built-in context compaction must stay off.** It triggers at 80k tokens whatever the model's context, and keeps only 40 % of the messages. That was the cause of the "forgets everything every 1–2 messages" reports.
+12. **Side calls reuse the chat's load options** (summaries, Auto Memory). A different `num_ctx` or other load option makes Ollama reload the model.
+
+## Memory limits
+
+13. **A wall, never an eject.** The Ollama service runs behind a fixed kernel memory limit sized so Ollama never reaches it. Nothing unloads a model on low memory: an unloading guard was tried, and it ejected the model mid-answer.
+14. **No gates or watchdogs in the owner's own tools.** That means no free-RAM start checks and no low-memory kills, because a brief spike must not end an unattended task. Such limits are only for test runs.
+15. **qwen3.6 stays at a 131072 context.** At 196608 the machine ran out of RAM and swapped. The 262144 context that Open WebUI used to send also took VRAM from the weights and halved reading speed.
+
+## Models
+
+16. **qwen3.6 runs with `use_mmap false`; Qwen4 with `use_mmap true`.** On this kernel a memory-mapped qwen3.6 kept being evicted from the file cache, so speed swung 10×. Qwen4 needs mmap so its 12 GB embedding table stays on disk; without mmap it would not fit.
+17. **`num_batch 2048`** on the chat models. It roughly doubled prompt reading against batch 512.
+18. **Vision: thinking off while an image is in play.** With thinking on, the vision models loop in their thinking whatever the sampling settings. Think in a model's Advanced Params overrides filters, so it must stay Default.
+19. **Qwen4: never use the `medium` thinking level.** Its template accepts only `xhigh`, `high`, `low` and `off`.
+20. **"-fast" model variants mean no thinking,** with Qwen's non-thinking sampling (0.7 / 0.8 / presence 1.5). A Modelfile cannot switch thinking off, so Think is set to Off on the Open WebUI entry.
+21. **Ollama holds one chat model at a time.** Switching between qwen and gemma reloads about 20 GB, so side calls should use the chat's own model, not another big one.
+
+## Tools
+
+22. **Network work happens in tools, not in code execution.** The browser-side Python (Pyodide) has no sockets or TLS. Tools run on the server.
+23. **Tools are attached to the models, and tool search is off.** Unattached tools are never offered to the model. Tool search cut descriptions to 400 characters and added a hop that small models handle badly.
+
+## PC Agent
+
+24. **Only messages typed in a chat reach the computer.** Internal calls (Auto Memory, summaries, actions, title generation) are answered locally, so they never start agent runs.
+25. **Every toolkit filter skips PC Agent chats.** The agent keeps its own context on the computer. Trimming, memory extraction, hints, cache warnings and output cleanup only damage those chats. `tests/test_functions.py` checks every filter.
+26. **Built for unattended runs:**
+    - No step limit by default.
+    - Tasks queue rather than being refused.
+    - Auto-continue on early stops.
+    - Crash backoff up to 10 minutes.
+    - Tools that wait for a person are disabled.
+    - Background subagents are disabled, because a headless run cut them off.
+27. **Stuck detection nudges; it never stops the task.** The agent is told to record failed approaches in `PROGRESS.md` and switch approach. Failures are kept by the server and repeated in every auto-continue, so a context summary cannot erase them.
+28. **Pause wraps up in at most 8 steps.** With 30 steps, a stuck agent used the wrap-up for 30 more retries.
