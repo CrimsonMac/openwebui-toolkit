@@ -167,5 +167,7 @@ What was built:
 
 ## 2026-12-20: Project docs
 
+**Commits:** `7092377`
+
 - Added `docs/`, documenting everything from the start of the project.
 - Every change now updates them; see [README.md](README.md).
