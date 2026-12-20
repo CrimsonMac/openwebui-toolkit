@@ -58,3 +58,9 @@ Rules the code and setup depend on, with the reason for each. Change one only on
 
 29. **Keep the IDs in oversized skill lists when they fit.** Removing the middle hides callable skills. Use a stable order and shorten descriptions so tool rounds can reuse the same prefix.
 30. **Flag gaps in rolling summaries.** A failed update can leave an older note looking current. Point to recent archive numbers without copying raw tool output into the system message.
+
+## Memory and mid-task changes
+
+31. **Rank facts when building the memory block.** Keep it stable on additions for prompt caching. Rebuild when an included fact changes or disappears, or the chat moves folders. A cached preference must not survive its deletion in the next injected block.
+32. **Similar wording alone cannot replace a fact.** Numbers and negations can reverse meaning. Automatic replacements require a visible ID and matching prior text. On systems with flock, both writers lock the same per-user store during read, modify and save.
+33. **Report observable progress.** Show active tools, elapsed time, completions, errors and queued messages. Distinguish hook pickup from task completion. Corrections can interrupt a retry wait. An already running command can still finish.

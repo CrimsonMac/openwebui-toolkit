@@ -60,11 +60,18 @@ NO_HUMAN_TOOLS = "AskUserQuestion EnterPlanMode ExitPlanMode"
 
 
 # Auto-continue: small models often end a reply by announcing the next step instead of taking it.
+TASK_RULES = (
+    "For complex tasks, track the requested outcomes and constraints. Check the key assumption first. "
+    "Use results to choose the next action. When a step fails, diagnose it before changing approach. "
+    "Check the actual result against each request before finishing. Report what changed, how you verified it "
+    "and any unresolved issue. For simple questions, answer directly."
+)
 CONTINUE_PROMPT = (
     "Continue the task. If PROGRESS.md exists in the working folder, read it first to see what is done and what is next, "
     "and read its \"Failed approaches\" section: never repeat anything listed there. "
     "Do the next step now with a tool call; do not describe it first. "
-    "If the whole task is finished, reply with a short final report instead."
+    "If the whole task is finished, report the verified result. If no permitted step remains, "
+    "state the blocker and what is unfinished."
 )
 ANNOUNCE = re.compile(
     r"\b(let me|let's|i'll|i will|i am going to|i'm going to|going to|next,? i|now i|i need to|"
@@ -98,7 +105,12 @@ def inbox_note(messages, after_last_step=False):
     if users:
         listed = "\n".join(f"- {m}" for m in users)
         intro = "The user sent this while you were working" + (" (it arrived after your last step)" if after_last_step else "")
-        parts.append(f"{intro}:\n{listed}\nRead it now and follow it before you go on. Say in one line how you are taking it into account.")
+        parts.append(
+            f"{intro}:\n{listed}\nApply messages in order. The newest correction wins where they conflict. "
+            "Keep the original goal unless the user replaces it. Answer a side question briefly and resume. "
+            "Skip superseded steps. For a correction or status request, answer in one short sentence "
+            "with the actual state and what will change. No headings, tables, recap or follow-up offer."
+        )
     return "\n\n".join(parts + notes)
 
 
@@ -284,6 +296,15 @@ def clip(text, limit):
     return text if len(text) <= limit else text[:limit] + f"\n[... {len(text) - limit} more characters]"
 
 
+def tool_preview(content, limit=2000):
+    """Keep the last diagnostic even when a command printed a long preamble."""
+    text = str(content or "")
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    return f"{text[:head]}\n[... {len(text) - limit} characters omitted ...]\n{text[-(limit - head):]}"
+
+
 def tool_summary(name, args):
     args = args or {}
     for key in ("command", "file_path", "path", "pattern", "url", "query", "description"):
@@ -333,6 +354,10 @@ class Run:
         self.lock = threading.Lock()
         self.listener, self.detached = emit, None
         self.pending = []  # sent, not yet picked up by the hook
+        self.started = time.monotonic()
+        self.active = {}
+        self.completed = self.errors = 0
+        self.wake = threading.Event()
         self.steps = 0
         self.paused = False
         self.halted = False  # /stop: no further agent process for this message
@@ -342,9 +367,33 @@ class Run:
         self.stuck = Stuck()
         self.mem_step, self.mem_mtime = 0, None  # step of the last notes check, and PROGRESS.md's timestamp then
 
+    def progress(self):
+        with self.lock:
+            now = time.monotonic()
+            parts = [f"{int(now - self.started)}s elapsed", f"{self.completed} finished · errors: {self.errors}"]
+            if self.active:
+                step, summary, start = next(iter(self.active.values()))
+                parts.append(f"Step {step}: {summary} ({int(now - start)}s)")
+                if len(self.active) > 1:
+                    parts.append(f"{len(self.active)} actions running")
+            elif self.paused:
+                parts.append("wrapping up")
+            else:
+                parts.append("waiting for agent output")
+            waiting = sum(k == "user" for _, k, _ in self.pending)
+            if waiting:
+                parts.append(f"{waiting} awaiting delivery")
+            return " · ".join(parts)
+
     def emit(self, event):
         """Sends to whoever follows the task now. A dropped chat starts the grace period instead of a stop."""
         with self.lock:
+            if event["type"] == "tool_start":
+                self.active[event.get("id")] = (event["step"], event["summary"], time.monotonic())
+            elif event["type"] == "tool_end":
+                self.active.pop(event.get("id"), None)
+                self.completed += 1
+                self.errors += int(bool(event.get("is_error")))
             listener = self.listener
         if listener is not None and not listener(event):
             with self.lock:
@@ -372,12 +421,19 @@ class Run:
             tmp.write_text(json.dumps({"text": text, "kind": kind}))
             os.replace(tmp, name)
             self.pending.append((name, kind, text))
+            if kind == "user":
+                self.wake.set()
 
     def delivered(self):
         """(kind, text) of what the hook has handed to the agent since the last check."""
         with self.lock:
-            done = [(kind, text) for name, kind, text in self.pending if not name.exists()]
-            self.pending = [(name, kind, text) for name, kind, text in self.pending if name.exists()]
+            done, waiting = [], []
+            for name, kind, text in self.pending:
+                if name.exists():
+                    waiting.append((name, kind, text))
+                else:
+                    done.append((kind, text))
+            self.pending = waiting
             return done
 
     def waiting(self, kind):
@@ -387,6 +443,7 @@ class Run:
     def undelivered(self):
         with self.lock:
             self.pending = []
+            self.wake.clear()
             return read_inbox(self.inbox)
 
     def clear(self):
@@ -422,13 +479,15 @@ class Agent:
 
     def hook_settings(self, inbox):
         hook = shlex.join([sys.executable, "-I", os.path.abspath(__file__), "--inbox-hook", str(inbox)])
-        return json.dumps({"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": hook}]}]}})
+        hooks = [{"matcher": "*", "hooks": [{"type": "command", "command": hook}]}]
+        return json.dumps({"hooks": {"PostToolUse": hooks, "PostToolUseFailure": hooks}})
 
     def join(self, run, message, default_folder, emit):
         """A message for a chat whose task is running: pass it on, then follow the task in this reply."""
         word = message.split()[0].lower() if message.split() else ""
         if word == "/stop":
             run.halted = True
+            run.wake.set()
             if run.stop:
                 run.stop("stopped from the chat with /stop")
             emit({"type": "text", "text": "Stopping the running task. Send `continue` later to pick it up again."})
@@ -444,7 +503,7 @@ class Agent:
                    if PAUSE.match(message) else "read this after its current step")
             emit({"type": "text", "text": f"_Sent to the running task (at step {run.steps}); the agent will {how}._"})
         run.attach(emit)
-        emit({"type": "status", "text": f"Following the running task (step {run.steps})"})
+        emit({"type": "status", "text": run.progress()})
         while not run.finished.wait(self.ping_seconds):
             if not run.follows(emit):
                 return  # a newer message took over, or this chat went away too
@@ -510,7 +569,8 @@ class Agent:
         if cmd == "/help":
             return HELP
         if cmd == "/status":
-            return self.status_text()
+            run = self.runs.get(chat_id)
+            return self.status_text() + ("\n\n" + run.progress() if run else "")
         if cmd == "/where":
             entry = self.state.get(chat_id)
             mode = f", mode `{entry['mode']}`" if entry.get("mode") else ""
@@ -587,6 +647,7 @@ class Agent:
                     "-p", prompt,
                     "--output-format", "stream-json", "--verbose",
                     "--permission-mode", MODES[mode],
+                    "--append-system-prompt", TASK_RULES,
                     "--disallowedTools", NO_HUMAN_TOOLS,
                     "--settings", self.hook_settings(run.inbox),
                 ]
@@ -595,6 +656,8 @@ class Agent:
                 if session:
                     argv += ["--resume", session]
                 info = self._stream(argv, folder, chat_id, run, mode)
+                with run.lock:
+                    run.active.clear()
                 seconds += info.get("seconds") or 0
                 if info.get("stopped") and not run.paused:
                     emit({"type": "error", "text": f"Task stopped: {info['stopped']}."})
@@ -616,7 +679,10 @@ class Agent:
                     kinds = [k for k, _ in late if k != "user"]
                     emit({"type": "text", "text": "_Passing on the message you sent while it worked._" if users else NOTICES.get(kinds[0], "")})
                     emit({"type": "status", "text": "Passing on your message" if users else "Notes check"})
-                    prompt, stalls = "\n\n".join(users + [t for k, t in late if k != "user"]), 0
+                    prompt = inbox_note(late, after_last_step=True) if len(users) > 1 else "\n\n".join(
+                        users + [t for k, t in late if k != "user"]
+                    )
+                    stalls = 0
                     continue
                 why = continue_reason(info)
                 if not why or self.args.auto_continue <= 0:
@@ -624,9 +690,11 @@ class Agent:
                 # An automatic continue without one successful tool step made no progress; two in a row end it.
                 stalls = stalls + 1 if auto and info.get("done") and not info.get("ok_tools") else 0
                 if stalls >= 2:
+                    info["subtype"] = "stalled"
                     emit({"type": "text", "text": "_Not continuing: the last two automatic continues made no progress._"})
                     break
                 if auto >= self.args.auto_continue:
+                    info["subtype"] = "retry_limit"
                     emit({"type": "text", "text": f"_Not continuing: reached {auto} automatic continues. Send `continue` to go on._"})
                     break
                 auto += 1
@@ -637,10 +705,26 @@ class Agent:
                 else:
                     # A crash or a backend hiccup (Ollama restarting, the model reloading): wait longer each time.
                     crashes += 1
-                    time.sleep(min(self.retry_seconds * 2 ** (crashes - 1), self.retry_seconds * 20))
+                    delay = min(self.retry_seconds * 2 ** (crashes - 1), self.retry_seconds * 20)
+                    deadline = time.monotonic() + delay
+                    while not run.wake.wait(min(self.ping_seconds, max(0, deadline - time.monotonic()))):
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            break
+                        emit({"type": "status", "text": f"Agent exited. Retrying in {int(left) + 1}s"})
+                        if run.gone_for() > self.grace_seconds:
+                            return
+                    if run.wake.is_set():
+                        pending = run.undelivered()
+                        if pending:
+                            run.paused = any(PAUSE.match(t) for k, t in pending if k == "user")
+                            prompt = inbox_note(pending, after_last_step=True)
+                            emit({"type": "status", "text": "Applying your message before retrying"})
+                            continue
                 prompt = self.continue_prompt(chat_id)
             if info.get("done"):
-                emit({"type": "done", "subtype": info.get("subtype"), "turns": info.get("turns"), "seconds": seconds})
+                emit({"type": "done", "subtype": "paused" if run.paused else info.get("subtype"),
+                      "turns": info.get("turns"), "seconds": seconds, "steps": run.steps, "errors": run.errors})
             else:
                 tail = info.get("stderr") or ""
                 emit({"type": "error", "text": "The agent ended without a result." + (f"\n{tail}" if tail else "")})
@@ -671,8 +755,13 @@ class Agent:
         def watch():
             # Keeps the connection alive and guards memory. A chat that went away and did not come back with a
             # message within the grace period means the user pressed stop.
-            while proc.poll() is None and not stop.is_set():
-                time.sleep(self.ping_seconds)
+            next_update = time.monotonic() + 15
+            while proc.poll() is None and not stop.wait(self.ping_seconds):
+                if proc.poll() is not None:
+                    return
+                if time.monotonic() >= next_update:
+                    emit({"type": "status", "text": run.progress()})
+                    next_update = time.monotonic() + 15
                 if self.args.min_avail_mb > 0 and 0 <= mem_available_mb() < self.args.min_avail_mb:
                     kill(f"free RAM fell below {self.args.min_avail_mb} MB")
                     break
@@ -692,6 +781,16 @@ class Agent:
                 except ValueError:
                     continue
                 kind = event.get("type")
+                if kind in ("assistant", "user", "result"):
+                    got = run.delivered()
+                    users = [t for k, t in got if k == "user"]
+                    if users:
+                        quoted = "; ".join(" ".join(m.split())[:120] for m in users)
+                        emit({"type": "text", "text": f"_The agent got your message: {quoted}_"})
+                        if any(PAUSE.match(m) for m in users):
+                            run.paused, run.after_pause = True, 0
+                    for note_kind in dict.fromkeys(k for k, _ in got if k != "user"):
+                        emit({"type": "text", "text": NOTICES.get(note_kind, "")})
                 if kind == "system" and event.get("subtype") == "init" and event.get("session_id"):
                     self.state.update(chat_id, session_id=event["session_id"], folder=str(folder))
                 elif kind == "system" and "compact" in str(event.get("subtype")):
@@ -742,16 +841,7 @@ class Agent:
                             emit({"type": "tool_end", "id": block.get("tool_use_id"),
                                   "name": names.get(block.get("tool_use_id"), ("", ""))[0],
                                   "summary": names.get(block.get("tool_use_id"), ("", ""))[1], "step": steps.get(block.get("tool_use_id")),
-                                  "output": clip(content, 2000), "is_error": bool(block.get("is_error"))})
-                    got = run.delivered()
-                    users = [t for k, t in got if k == "user"]
-                    if users:
-                        quoted = "; ".join(" ".join(m.split())[:120] for m in users)
-                        emit({"type": "text", "text": f"_The agent got your message: {quoted}_"})
-                        if any(PAUSE.match(m) for m in users):
-                            run.paused, run.after_pause = True, 0
-                    for note_kind in dict.fromkeys(k for k, _ in got if k != "user"):
-                        emit({"type": "text", "text": NOTICES.get(note_kind, "")})
+                                  "output": tool_preview(content), "is_error": bool(block.get("is_error"))})
                 elif kind == "result":
                     done = True
                     if blocked and mode != "full":

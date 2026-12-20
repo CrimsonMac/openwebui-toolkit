@@ -68,7 +68,8 @@ FAKE.write_text(textwrap.dedent(f"""
         # Waits for a message sent mid-run, then runs the --settings hook the way Claude Code does after a tool.
         import shlex, subprocess
         settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
-        hook = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"]
+        event_name = "PostToolUseFailure" if task == "listen-failure" else "PostToolUse"
+        hook = settings["hooks"][event_name][0]["hooks"][0]["command"]
         inbox = shlex.split(hook)[-1]
         out({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "w1", "name": "Bash", "input": {{"command": "sleep 2"}}}}]}}}})
         for _ in range(100):
@@ -76,10 +77,10 @@ FAKE.write_text(textwrap.dedent(f"""
                 break
             time.sleep(0.05)
         heard = ""
-        if task == "listen":
-            r = subprocess.run(shlex.split(hook), input=json.dumps({{"hook_event_name": "PostToolUse"}}), capture_output=True, text=True)
+        if task in ("listen", "listen-failure"):
+            r = subprocess.run(shlex.split(hook), input=json.dumps({{"hook_event_name": event_name}}), capture_output=True, text=True)
             heard = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"] if r.stdout.strip() else ""
-        out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "w1", "content": "slept"}}]}}}})
+        out({{"type": "user", "message": {{"content": [{{"type": "tool_result", "tool_use_id": "w1", "content": "slept", "is_error": task == "listen-failure"}}]}}}})
         if "pause" in heard:
             out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Paused after the sleep."}}]}}}})
         else:
@@ -110,6 +111,7 @@ FAKE.write_text(textwrap.dedent(f"""
         time.sleep(1.5)
     if task == "hang":
         open({str(TMP / "hang.pid")!r}, "w").write(str(os.getpid()))
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Waiting."}}]}}}})
         time.sleep(60)
     out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Looking."}},
         {{"type": "tool_use", "id": "t1", "name": "Bash", "input": {{"command": "ls -la"}}}}]}}}})
@@ -209,9 +211,11 @@ def test_task_streams_and_resumes_in_the_chosen_folder():
     assert "<details>" in text and "file.txt" in text, "tool output shown in a collapsed section"
     assert "<summary>Step 1 · Bash: ls -la</summary>" in text, "each section names its step and command"
     assert any("Step 1: Bash: ls -la" in s for s in statuses), statuses
+    assert any("Step 1 finished" in s for s in statuses)
     assert statuses[-1].startswith("Done"), statuses
     first = calls()[-1]
     assert first["cwd"] == str(WORK / "proj" / "src"), first
+    assert S.TASK_RULES in first["argv"]
     assert "--resume" not in first["argv"]
     assert "--max-turns" not in first["argv"], "no step limit by default"
     assert "AskUserQuestion" in first["argv"][first["argv"].index("--disallowedTools") + 1], "tools that wait for a person are off"
@@ -233,7 +237,9 @@ def test_task_streams_and_resumes_in_the_chosen_folder():
 def test_stop_in_the_chat_ends_the_agent():
     pid_file = TMP / "hang.pid"
     pid_file.unlink(missing_ok=True)
+    start = time.monotonic()
     asyncio.run(ask(make_pipe(), "hang", chat="c3", stop_after="Working in"))
+    assert time.monotonic() - start < 3, "canceling must not wait for the command to finish"
     for _ in range(50):
         if pid_file.exists():
             break
@@ -314,7 +320,8 @@ def _auto_continue():
 
     behavior.write_text("announce-forever")
     before = len(calls())
-    text, _ = asyncio.run(ask(make_pipe(), "something", chat="c7"))
+    text, statuses = asyncio.run(ask(make_pipe(), "something", chat="c7"))
+    assert statuses[-1].startswith("Stopped")
     assert len(calls()) - before == 3, "two continues without progress end it"
     assert "made no progress" in text, text
 
@@ -413,6 +420,26 @@ def interrupt_with(task, chat, message):
     return asyncio.run(go())
 
 
+def test_progress_tracks_parallel_actions_and_ordered_corrections():
+    run = S.Run("progress", lambda event: True, TMP / "progress-inbox")
+    for n in (1, 2):
+        run.emit({"type": "tool_start", "id": n, "step": n, "summary": f"Read: item {n}"})
+    assert "2 actions running" in run.progress()
+    preview = S.tool_preview("start" + "x" * 8000 + "final diagnostic")
+    assert preview.startswith("start") and preview.endswith("final diagnostic")
+    run.send("use the old file")
+    run.send("actually use the new file")
+    assert "2 awaiting delivery" in run.progress() and run.wake.is_set()
+    note = S.inbox_note(run.undelivered())
+    assert note.index("old file") < note.index("new file") and "newest correction" in note
+    assert not run.wake.is_set()
+    run.emit({"type": "tool_end", "id": 1, "is_error": True})
+    assert "Step 2: Read: item 2" in run.progress() and "1 finished" in run.progress()
+    hooks = json.loads(S.Handler.agent.hook_settings(run.inbox))["hooks"]
+    assert "PostToolUseFailure" in hooks
+    run.clear()
+
+
 def test_messages_sent_mid_run_reach_the_agent():
     before = len(calls())
     text, statuses = interrupt_with("listen", "c11", "also check the logs")
@@ -423,6 +450,9 @@ def test_messages_sent_mid_run_reach_the_agent():
     assert len(calls()) - before == 1, "the message joined the running task; nothing restarted"
     assert not S.Handler.agent.runs and not S.Handler.agent.busy.locked()
 
+    text, statuses = interrupt_with("listen-failure", "c11", "skip the failed step")
+    assert "Heard: - skip the failed step" in text
+    assert "errors: 1" in statuses[-1]
     text, _ = interrupt_with("listen", "c11", "pause please")
     assert "wrap up after its current step" in text and "Paused after the sleep." in text and "_Paused." in text, text
     assert "Auto-continue" not in text, "a pause is not continued automatically"

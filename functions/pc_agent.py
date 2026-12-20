@@ -1,7 +1,7 @@
 """
 title: PC Agent
 author: Crimson
-version: 1.5.0
+version: 1.6.0
 required_open_webui_version: 0.5.0
 description: A model entry that hands each message to a terminal coding agent running on your own computer (Claude Code pointed at a local model, for example) and streams back what it does - its replies, the commands it runs and their output. Each chat keeps its own agent session and working folder; pick the folder with /cd. Needs scripts/pc_agent_server.py running on that computer.
 """
@@ -87,7 +87,8 @@ class Pipe:
         """Runs in a thread: reads the server's JSON lines and hands them to the event loop."""
 
         def put(item):
-            loop.call_soon_threadsafe(queue.put_nowait, item)
+            if not holder.get("closed") and not loop.is_closed():
+                loop.call_soon_threadsafe(queue.put_nowait, item)
 
         req = urllib.request.Request(
             self.valves.server_url.rstrip("/") + "/chat",
@@ -95,14 +96,14 @@ class Pipe:
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.valves.token}"},
         )
         try:
-            resp = urllib.request.urlopen(req, timeout=self.valves.connect_timeout)
-            holder["resp"] = resp
-            # The server sends a ping every 5 seconds, so the read timeout only trips if it really went away.
-            for line in resp:
-                try:
-                    put(json.loads(line))
-                except ValueError:
-                    continue
+            with urllib.request.urlopen(req, timeout=self.valves.connect_timeout) as resp:
+                for line in resp:
+                    if holder.get("closed"):
+                        break
+                    try:
+                        put(json.loads(line))
+                    except ValueError:
+                        continue
         except urllib.error.HTTPError as e:
             put({"type": "error", "text": "The PC agent refused the request (wrong token?)." if e.code == 401 else f"PC agent error {e.code}."})
         except Exception as e:
@@ -173,13 +174,21 @@ class Pipe:
                     steps = event.get("step") or steps + 1  # the server counts across replies that follow one task
                     started[event.get("id")] = (steps, event.get("summary") or "")
                     await status(f"Step {steps}: {event.get('summary') or event.get('name')}")
-                elif kind == "tool_end" and self.valves.show_tool_output:
+                elif kind == "tool_end":
                     step, summary = started.pop(event.get("id"), (event.get("step") or steps, event.get("summary") or ""))
+                    outcome = "reported an error" if event.get("is_error") else "finished"
+                    await status(f"Step {step} {outcome} · {event.get('name') or 'tool'}")
+                    if not self.valves.show_tool_output:
+                        continue
                     output = event.get("output", "") or ""
                     label = _label(step, summary, event.get("name") or "", output, bool(event.get("is_error")))
                     limit = max(self.valves.tool_output_chars, 0)
                     if len(output) > limit:
-                        output = output[:limit].rstrip() + f"\n[... {len(output) - limit} more characters on the PC]"
+                        if limit >= 80:
+                            tail = limit // 2
+                            output = output[:limit - tail] + f"\n[... {len(output) - limit} characters omitted ...]\n" + output[-tail:]
+                        else:
+                            output = output[:limit].rstrip() + f"\n[... {len(output) - limit} more characters on the PC]"
                     yield f"\n\n<details>\n<summary>{label}</summary>\n\n{_fence(output)}\n\n</details>\n"
                 elif kind == "error":
                     yield ("\n\n" if wrote_text else "") + f"**{event.get('text', 'Error')}**"
@@ -189,13 +198,14 @@ class Pipe:
                     if event.get("subtype") == "error_max_turns":
                         yield f"\n\n_Stopped after {event.get('turns')} steps (the limit). Send `continue` to go on._"
                     seconds = event.get("seconds")
-                    await status(f"Done in {seconds} s" if seconds else "Done", done=True)
+                    subtype = event.get("subtype")
+                    state = "Paused" if subtype == "paused" else "Done" if subtype in ("success", "command", None) else "Stopped"
+                    if seconds:
+                        state += f" in {seconds} s"
+                    if event.get("steps"):
+                        state += f" · steps: {event['steps']} · errors: {event.get('errors', 0)}"
+                    await status(state, done=True)
         finally:
-            # A stop in the chat lands here; closing the connection makes the server end the task.
+            # Let the reader close its own socket at the next event or heartbeat.
+            # Closing it here can block the event loop while a new reply tries to join.
             holder["closed"] = True
-            resp = holder.get("resp")
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:
-                    pass

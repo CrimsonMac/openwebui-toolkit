@@ -168,6 +168,45 @@ def test_remember_command_and_update():
     assert "bees" in got, "an update that names a missing id is kept as a new memory"
 
 
+def test_rank_old_facts_keep_numbers_and_invalidate_forgotten_context():
+    F = load("functions", "auto_memory").Filter()
+    F.valves.max_inject_chars = 70
+    F.valves.idle_seconds = 0
+    T = load("tools", "memory").Tools()
+    u = {"id": "ranked"}
+    for text in ["The backup host uses port 22.", "The backup host uses port 23.",
+                 "The project has an unrelated recent preference."]:
+        assert "Saved" in asyncio.run(T.remember(text, __user__=u))
+    assert "Error" in asyncio.run(T.remember("The password is: example", __user__=u))
+    best = asyncio.run(T.recall("backup host port 22", __user__=u)).splitlines()[0]
+    assert "port 22" in best
+    assert "No memory" in asyncio.run(T.recall("ort", __user__=u))
+    first, history = chat(F, "forgotten", "Which host uses port 22?", user="ranked")
+    assert "port 22" in first["messages"][0]["content"]
+    asyncio.run(T.forget(1, __user__=u))
+    second, _ = chat(F, "forgotten", "hello", user="ranked", history=history)
+    assert "port 22" not in second["messages"][0]["content"]
+
+
+def test_moving_a_chat_refreshes_project_scope():
+    f = load("functions", "auto_memory").Filter()
+    assert asyncio.run(f._project("moving", "u", {"folder_id": "f1"}))[1] == "Home Lab"
+    assert asyncio.run(f._project("moving", "u", {"folder_id": "f2"}))[1] == "Thesis"
+    assert asyncio.run(f._project("moving", "u", {})) == ("", "")
+
+
+def test_update_cannot_cross_projects_or_overwrite_a_newer_fact():
+    F = load("functions", "auto_memory").Filter()
+    original = "The lab uses red labels."
+    edit = [("UPDATE", 1, "The lab uses blue labels.")]
+    lab = ("lab", "Lab")
+    F._add("scopes", [("PROJECT", None, original)], lab, "user")
+    assert not F._add("scopes", edit, ("other", "Other"), "auto", shown={1: original})
+    assert not F._add("scopes", edit, lab, "auto", shown={})
+    assert F._add("scopes", edit, lab, "auto", shown={1: original})
+    assert not F._add("scopes", [("UPDATE", 1, original)], lab, "auto", shown={1: original})
+
+
 def test_never_in_the_way():
     F = load("functions", "auto_memory").Filter()
     F.valves.idle_seconds = 0

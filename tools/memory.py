@@ -1,17 +1,18 @@
 """
 title: Memory
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 description: Long-term memory the model can write to and search, kept per user and split into one global list plus one list per project. Shares its store with the Auto Memory filter, so both see the same memories. Works on its own too.
 """
 
-import difflib
 import json
 import os
 import re
 import tempfile
 import threading
 import time
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime
 
 from pydantic import BaseModel, Field
@@ -29,12 +30,48 @@ def _base() -> str:
     return os.path.join(base, "memory_store")
 
 
+@contextmanager
+def _writing(path):
+    # The filter and tool load as separate modules and can run in separate workers.
+    with _LOCK:
+        try:
+            import fcntl
+        except ImportError:
+            yield
+            return
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
 def _slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:60]
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\W+", " ", text.lower()).strip()
+    # Preserve signs, versions and identifiers. Similar sentences may disagree.
+    return " ".join(text.casefold().split()).rstrip(".!?")
+
+
+def _rank(items, query):
+    """Match complete terms, with a bonus for phrases and uncommon evidence."""
+    stop = set("the and are was for from with have that this what how which about tell you your my me do is in of to".split())
+
+    def words(text):
+        return re.findall(r"\w+", text.casefold())
+    wanted = set(words(query)) - stop
+    if not wanted:
+        return sorted(items, key=lambda m: m.get("updated", 0), reverse=True), False
+    matches = [(m, wanted.intersection(words(m["text"]))) for m in items]
+    counts = Counter(w for _, hits in matches for w in hits)
+    phrase = " ".join(words(query))
+
+    def score(pair):
+        m, hits = pair
+        exact = bool(hits) and f" {phrase} " in " " + " ".join(words(m["text"])) + " "
+        return exact, len(hits), sum(1 / counts[w] for w in hits), m.get("updated", 0)
+    return [m for m, hits in sorted(matches, key=score, reverse=True) if hits], True
 
 
 class Tools:
@@ -113,17 +150,19 @@ class Tools:
         :return: Confirmation with the memory id.
         """
         text = " ".join(str(text or "").split())
+        if re.search(r"(?i)\b(?:password|passwd|passphrase|api[ _-]?key|secret|token|private key)\b\s*(?:is\b|=|:)", text):
+            return "Error: do not store secrets in memory."
         if len(text) < 8:
             return "Error: text is too short. Write the fact as a full sentence."
         if len(text) > self.valves.max_memory_chars:
             return f"Error: too long ({len(text)} characters, limit {self.valves.max_memory_chars}). Save one fact per call."
         slug, name = self._scope(project, __metadata__)
         now = time.time()
-        with _LOCK:
+        with _writing(self._path(__user__)):
             data = self._load(__user__)
             for m in data["items"]:
-                if m.get("project", "") == slug and difflib.SequenceMatcher(None, _norm(m["text"]), _norm(text)).ratio() > 0.85:
-                    m.update(text=text, updated=now)
+                if m.get("project", "") == slug and _norm(m["text"]) == _norm(text):
+                    m.update(text=text, updated=now, source="tool")
                     self._save(__user__, data)
                     return f"Updated memory #{m['id']} (it already existed)."
             data["seq"] = int(data.get("seq", 0)) + 1
@@ -155,22 +194,12 @@ class Tools:
         if p.lower() not in ("all", "everything", "any"):
             slug, _ = self._scope(p, __metadata__)
             items = [m for m in items if not m.get("project") or (slug and m.get("project") == slug)]
-        words = [w for w in re.findall(r"\w+", (query or "").lower()) if len(w) > 2]
-        if words:
-            scored = []
-            for m in items:
-                text = m["text"].lower()
-                score = sum(min(text.count(w), 2) for w in words)
-                if score:
-                    scored.append((score, m.get("updated", 0), m))
-            scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-            hits = [m for _, _, m in scored[:15]]
-            if not hits:
-                return f"No memory matches '{query}'. Try other words, or project \"all\"."
-        else:
-            hits = sorted(items, key=lambda m: m.get("updated", 0), reverse=True)[:25]
-            if not hits:
-                return "No memories in this scope."
+        hits, searched = _rank(items, query or "")
+        if not hits:
+            if searched:
+                return f"No memory matches '{query}'. Try other words, or project 'all'."
+            return "No memories in this scope."
+        hits = hits[:15 if searched else 25]
         return self._clip("\n".join(self._line(m) for m in hits))
 
     async def forget(self, memory_id: int, __user__: dict = None) -> str:
@@ -180,7 +209,7 @@ class Tools:
         :param memory_id: The number of the memory, as shown by recall.
         :return: Confirmation.
         """
-        with _LOCK:
+        with _writing(self._path(__user__)):
             data = self._load(__user__)
             keep = [m for m in data["items"] if m["id"] != int(memory_id)]
             if len(keep) == len(data["items"]):

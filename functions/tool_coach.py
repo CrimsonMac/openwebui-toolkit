@@ -1,7 +1,7 @@
 """
 title: Tool Coach
 author: Crimson
-version: 1.1.0
+version: 1.2.0
 required_open_webui_version: 0.5.0
 description: Gets local models to actually use what they have. Adds short rules on when to call tools and load skills, and marks each user message with the tools and skills that fit it, picked by matching the message against their descriptions. The marks are the same on every turn, so the prompt cache is kept.
 """
@@ -28,7 +28,10 @@ RULES = (
     "- Make the call instead of announcing it. Use its result for the next step.\n"
     "- Check results against the request. Retry only after correcting a specific error. "
     "If still blocked, explain what failed. Never invent results.\n"
-    "- Finish with the answer, evidence and any important uncertainty."
+    "- For multi-step work, track the goal and constraints. Test the assumption most likely to change the answer. "
+    "When evidence conflicts, resolve it or state what is uncertain. New user corrections take priority over old memory.\n"
+    "- Lead with the answer. Match the requested format. For actions, distinguish verified results from plans. "
+    "Keep simple replies short. Omit routine narration and unsolicited follow-up offers."
 )
 
 STOP = set(

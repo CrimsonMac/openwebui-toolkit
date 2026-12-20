@@ -33,13 +33,13 @@ Replace the path with any file from the tables below. Pasting the file's content
 | [date_context.py](functions/date_context.py) | Filter | Tells the model today's date (and optionally the time) without invalidating the prompt cache every turn |
 | [output_cleanup.py](functions/output_cleanup.py) | Filter | Removes leaked chat-template tokens, cuts a reply that got stuck repeating itself, collapses blank lines; leaves code blocks alone |
 | [cache_watch.py](functions/cache_watch.py) | Filter | Warns when an early change forces the backend to re-read the conversation, says what changed and roughly how long it takes |
-| [auto_memory.py](functions/auto_memory.py) | Filter | Long-term memory that fills itself: reads a chat once it has gone idle and saves lasting facts, saves at once on `/remember ...`, and shows saved memories to the model in later chats. Chats in a folder get that folder's own project memory. Details [below](#memory-in-detail) |
-| [tool_coach.py](functions/tool_coach.py) | Filter | Suggests tools and shows the exact view_skill call for matching skills, using their IDs even when display names differ |
+| [auto_memory.py](functions/auto_memory.py) | Filter | Long-term memory that fills itself: reads a chat once it has gone idle and saves lasting facts, saves at once on `/remember ...`, and ranks relevant facts first in later chats. Chats in a folder get that folder's own project memory. Details [below](#memory-in-detail) |
+| [tool_coach.py](functions/tool_coach.py) | Filter | Suggests tools and shows the exact view_skill call for matching skills, using their IDs even when display names differ. Encourages checking assumptions and reporting verified results |
 | [steady_vision.py](functions/steady_vision.py) | Filter | Consistent answers about images without thinking in circles: while an image is in play, thinking is off, the temperature is low, there is no presence penalty, and a rule says to report only what is clearly visible |
 | [quick_answer.py](functions/quick_answer.py) | Filter (switch) | A switch in the message box that turns off the thinking phase for quick questions |
 | [handoff_brief.py](functions/handoff_brief.py) | Action | Button under a reply that writes a brief of the whole chat to paste into a fresh one |
 | [second_opinion.py](functions/second_opinion.py) | Pipe | A model entry where one model drafts, a second reviews, and the first revises |
-| [pc_agent.py](functions/pc_agent.py) | Pipe | A model entry that hands each message to a terminal coding agent on your own computer and streams back its replies, commands and output; each chat has its own folder and session. Details [below](#pc-agent-in-detail) |
+| [pc_agent.py](functions/pc_agent.py) | Pipe | A model entry that hands each message to a terminal coding agent on your own computer and streams replies, step progress, tool errors and delivery updates. Each chat has its own folder and session. Details [below](#pc-agent-in-detail) |
 
 ## Tools
 
@@ -47,7 +47,7 @@ Replace the path with any file from the tables below. Pasting the file's content
 |---|---|
 | [calc_time.py](tools/calc_time.py) | Exact arithmetic, unit conversion, date differences, date arithmetic, current time |
 | [text_utils.py](tools/text_utils.py) | Count characters, words and occurrences, word frequency, diff two texts, sort and dedupe lines, run a regex, hash and encode, validate JSON |
-| [memory.py](tools/memory.py) | Long-term memory with one global list and one list per project: remember, recall, forget, list projects. Same store as the Auto Memory filter |
+| [memory.py](tools/memory.py) | Long-term memory with one global list and one list per project: remember, recall, forget, list projects. Ranks matches by phrase, term coverage, rarity and recency. Shares the Auto Memory store |
 | [sec_tools.py](tools/sec_tools.py) | Look up a CVE (NVD, EPSS, known-exploited flag), compute a CVSS 3.x score from a vector, identify a hash type with its hashcat mode, peel encodings off a string, decode a JWT, work out a subnet |
 | [chat_history.py](tools/chat_history.py) | Find exact phrases and rare terms in archived messages, then read the original text by message number |
 | [notes.py](tools/notes.py) | A persistent per-user notebook: save, search, list, read and delete notes across chats |
@@ -141,9 +141,11 @@ How saving happens:
 - **When told.** `/remember I use fish, not bash` (or `remember: ...`) is saved as written, at once. The model can also call the tool's `remember` when asked in plain words.
 - **Corrections.** The idle pass sees the existing memories and can replace one that has become outdated instead of adding a second.
 
+Memory compares normalized text for duplicates. Small differences such as port numbers and negations can matter, so similar statements can coexist. Explicit corrections still use memory IDs. The idle extractor cannot replace an existing fact outside the set it was shown.
+
 How projects work: a chat inside an Open WebUI folder belongs to the project named after that folder. Facts about the project are stored under it and only shown in chats in the same folder; facts about the user are global and shown everywhere. Chats outside folders use global memory only. The tool takes a `project` argument for anything else.
 
-How memories reach the model: at the start of a chat the newest memories (up to `max_inject_chars`) are added to the system prompt. A chat keeps that block unchanged until it has been quiet for `refresh_after_minutes`, because a changed system prompt would make the backend re-read the whole conversation. Older memories stay searchable through the tool's `recall`.
+How memories reach the model: the first request helps select relevant project and global facts, then recent facts fill spare space. The block stays stable for the prompt cache until `refresh_after_minutes` of inactivity, a folder change or a correction or deletion affecting the block. When the topic changes mid-chat, use `recall` for current facts. Older memories stay searchable through the tool's `recall`.
 
 | Valve | Default | Note |
 |---|---|---|
@@ -192,6 +194,8 @@ In a chat with PC Agent:
 Stopping the reply in the chat stops the agent on the computer (after a 10 second grace period, see below), and closing the tab does not: the reply runs on the Open WebUI server. One task runs at a time; a task from another chat waits its turn. Each collapsed section names its step, the command and how it ended. There is no step limit unless `max_turns` is set in the valves, and the chat shows a short preview of each command's output (`tool_output_chars`, 600) so a night of work stays readable on a phone.
 
 **Talking to a running task.** Turn off *Message queue* in Settings → Interface, so a message sent while a reply streams goes out at once. Open WebUI then ends the current reply and sends the message; the server keeps the task running for 10 seconds and, when the same chat sends something in that time, hands it to the agent instead of stopping. The agent reads it after its current step (a hook that runs after every tool call), and the new reply shows the rest of the task with the same step numbers. *pause*, *wait* or *hold on* (or *stop* on its own) asks the agent to wrap up instead of cutting it off: it lets the current step finish, stops what it started in the background, updates PROGRESS.md, commits and ends with a report of where it stopped. No auto-continue follows; `continue` picks it up again. `/stop` and the stop button end the task at once. A message sent after the agent's last step becomes its next task. With the message queue on, messages wait in the browser until the reply ends.
+
+**Live progress.** Install both the pipe and server update. During a task, `/status` includes the current action, elapsed time, completions, errors and pending user messages. The server refreshes progress about every 15 seconds during a long step. Long output previews keep both ends. Messages can reach the agent after failed steps as well as successful ones, and interrupt a crash retry delay. A delivery receipt means the hook picked up the message. An action already in progress may still finish. Use `/stop` to interrupt it.
 
 **Stuck and forgetful agents.** A small model that hits a wall tends to run the same kind of command again and again, and each context summary erases the memory of having tried. The server watches for this and nudges the agent through the same hook, without ending the task:
 

@@ -13,8 +13,8 @@ Verification levels:
 | Extension | Version | Verified | Notes |
 |---|---|---|---|
 | Context Trim | 3.1.0 | unit, catalog replay | Installed. Server-side replay passed. Needs the built-in compaction off and the Chat History tool attached. Long real chats after 3.0 have not been reviewed. |
-| Auto Memory | 1.0.0 | unit, extraction prompt live on qwen | Per-folder memory needs chats in folders. |
-| Tool Coach | 1.1.0 | unit, small-model harness | Installed. Only hints at tools that are enabled for the chat. |
+| Auto Memory | 1.1.0 | unit, server harness | Per-folder memory needs chats in folders. |
+| Tool Coach | 1.2.0 | unit, Qwen4 prompt harness | Installed. Only hints at tools that are enabled for the chat. |
 | Steady Vision | 1.2.0 | unit, live reproduction on qwen3.6-vision | Gemma and multi-image chats untested. |
 | Cache Watch | 1.0.0 | unit | Installed globally. `read_tokens_per_second` should match the model (about 2000 for qwen3.6, 1800 for Qwen4). |
 | Quick Answer | 1.0.0 | unit | Installed globally. |
@@ -22,7 +22,7 @@ Verification levels:
 | Output Cleanup | 1.0.0 | unit | |
 | Handoff Brief | 1.0.0 | unit | |
 | Second Opinion | 1.0.0 | unit | Slow when its two models are different big models, because Ollama swaps them. |
-| PC Agent (pipe) | 1.5.0 | unit, live end to end, owner (phone) | Mid-run messages need Open WebUI's Message queue setting off. |
+| PC Agent (pipe) | 1.6.0 | unit, live /status | Mid-run messages need Open WebUI's Message queue setting off. |
 
 ## Tools
 
@@ -32,7 +32,7 @@ Verification levels:
 | Web Inspector | 1.0.0 | unit (local test server) | Attached. |
 | Web Reader | 1.0.0 | unit, live fetch | Attached. |
 | Chat History | 1.1.0 | unit | Installed. Exact phrase ranking and snippet selection tested. Reads the archive that Context Trim writes. |
-| Memory | 1.0.0 | unit | Attached. |
+| Memory | 1.1.0 | unit, server harness | Attached. |
 | Text Utilities | 1.0.0 | unit | Attached. |
 | Security Tools | 1.0.0 | unit, live CVE lookup | Attached. |
 | Notes | 1.0.0 | unit | Not attached by default. |
@@ -59,8 +59,8 @@ Verification levels:
 
 ## Open items
 
-- **Qwen4 in Open WebUI:** unconfirmed whether Think is set to Off on the Fast entry and whether the five in-app checks in the preset pass.
-- **PC Agent overnight run:** the hardening from 2026-12-01 (stuck detection, narration rule, notes nudges, 8-step pause) has not been seen on a long real run.
+- **Qwen4 in Open WebUI:** reduced-memory probes passed, but the shorter correction prompt remains unverified. Still unconfirmed whether Think is set to Off on the Fast entry and whether the five in-app checks in the preset pass.
+- **PC Agent overnight run:** the new progress and correction paths plus the hardening from 2026-12-01 (stuck detection, narration rule, notes nudges, 8-step pause) have not been seen on a long real run.
 - **Context Trim in real long chats:** 3.0 was verified in a harness. Nobody has yet reviewed a real long tool-heavy chat in Open WebUI for repeated work.
 - **Steady Vision on Gemma** and with several images: untested.
 - **Skill list size:** Context Trim 3.1 retained all 155 IDs in a catalog replay. Check actual skill selection and prompt counts in a live chat.
