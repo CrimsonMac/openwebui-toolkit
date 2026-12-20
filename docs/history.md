@@ -183,6 +183,8 @@ What was built:
 
 ## 2026-12-20: Memory relevance, reasoning and live task updates
 
+**Commits:** `f3f4ea2`
+
 - Auto Memory and Memory 1.1.0 rank older relevant facts ahead of unrelated recent ones, keep distinct numeric facts, recheck folder scope and invalidate corrected or deleted context. Idle updates check the visible prior text. Per-user writer locks protect concurrent saves on Linux.
 - Tool Coach 1.2.0 and PC Agent ask for evidence, constraint checks, direct answers and verification before completion. PC Agent 1.6.0 shows current actions, elapsed time, errors and queued messages. Failure hooks deliver steering and retry waits can be interrupted. Stalled continuations no longer report success.
 - Verified with the offline suite, an isolated Qwen4 run, a database rehearsal, stored content and settings checks, scratch memory readback and a live PC Agent status request after deployment. See testing.md for the slowdown and interrupted retest. Full live multi-step chat behavior remains unverified.
