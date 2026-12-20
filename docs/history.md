@@ -174,6 +174,8 @@ What was built:
 
 ## 2026-12-20: Skill discovery and chat history retrieval
 
+**Commits:** `f9553dc`
+
 - Context Trim 3.1.0 keeps an index of oversized skill lists. The old head and tail cut retained only 61 of 155 IDs in a replay. The index kept all 155 and reduced the estimated cost from 8,443 to 4,509 tokens. Failed summaries now flag missing work and include recent archive references when available.
 - Tool Coach 1.1.0 uses explicit skill IDs, shorter instructions and stronger cues for common tasks. Replaced repeated vocabulary scans with document frequency counts. A small-model test caught an extra word copied into a skill ID. Explicit call syntax passed three retests.
 - Chat History 1.1.0 prioritizes exact phrases and anchors other snippets on a rare term. Previously a common word could put the matching identifier outside the snippet.
