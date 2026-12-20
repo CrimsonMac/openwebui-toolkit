@@ -22,7 +22,7 @@ Behaviour learned from the Open WebUI source code (0.13.3–0.13.5) and from Oll
 - **Plugin requirements:** Open WebUI runs `pip` at every start for each plugin's `requirements:` line. A uv-tool install ships without `pip`, so those installs fail until `pip` is added to its environment; an upgrade may remove it again.
 - **Tools must be attached:** they reach the model only when attached to the model, or picked in the chat's `+` menu.
 - **Tool search** wraps tools behind a search step and cuts descriptions (400 characters by default).
-- **Skills cost tokens:** with built-in skills on, every skill's name and description is listed in every request. 155 skills came to about 17,000 tokens, whatever skills the model has set.
+- **Skill lists in 0.13.5.** With native built-in skill tools, middleware builds an `<available_skills>` manifest of accessible active skills. It can insert a hidden `list_available_skills` call and result when the last result differs. The result can carry only a call ID and content, so match it to the assistant call by ID. The `view_skill` argument is the skill ID, which can differ from its display name. Other modes can put the list in the system message instead.
 - **Code execution** (Pyodide) runs in the browser tab: no sockets, no TLS. Open WebUI's default prompt still suggests it can make API calls.
 - **Internal calls** (title and tag generation, Auto Memory, summaries, actions) reach a pipe like normal requests. They can be told apart by `__task__`, a missing chat id, or `stream: false`.
 

@@ -12,9 +12,9 @@ Verification levels:
 
 | Extension | Version | Verified | Notes |
 |---|---|---|---|
-| Context Trim | 3.0.0 | unit, harness | Installed. Needs the built-in compaction off and the Chat History tool attached. Long real chats after 3.0 have not been reviewed. |
+| Context Trim | 3.1.0 | unit, catalog replay | Installed. Server-side replay passed. Needs the built-in compaction off and the Chat History tool attached. Long real chats after 3.0 have not been reviewed. |
 | Auto Memory | 1.0.0 | unit, extraction prompt live on qwen | Per-folder memory needs chats in folders. |
-| Tool Coach | 1.0.0 | unit, hint matching on sample messages | Only hints at tools that are enabled for the chat. |
+| Tool Coach | 1.1.0 | unit, small-model harness | Installed. Only hints at tools that are enabled for the chat. |
 | Steady Vision | 1.2.0 | unit, live reproduction on qwen3.6-vision | Gemma and multi-image chats untested. |
 | Cache Watch | 1.0.0 | unit | Installed globally. `read_tokens_per_second` should match the model (about 2000 for qwen3.6, 1800 for Qwen4). |
 | Quick Answer | 1.0.0 | unit | Installed globally. |
@@ -31,7 +31,7 @@ Verification levels:
 | Calculator & Time | 1.0.0 | unit | Attached to the chat models. |
 | Web Inspector | 1.0.0 | unit (local test server) | Attached. |
 | Web Reader | 1.0.0 | unit, live fetch | Attached. |
-| Chat History | 1.0.0 | unit, harness | Attached. Reads the archive that Context Trim writes. |
+| Chat History | 1.1.0 | unit | Installed. Exact phrase ranking and snippet selection tested. Reads the archive that Context Trim writes. |
 | Memory | 1.0.0 | unit | Attached. |
 | Text Utilities | 1.0.0 | unit | Attached. |
 | Security Tools | 1.0.0 | unit, live CVE lookup | Attached. |
@@ -63,7 +63,7 @@ Verification levels:
 - **PC Agent overnight run:** the hardening from 2026-12-01 (stuck detection, narration rule, notes nudges, 8-step pause) has not been seen on a long real run.
 - **Context Trim in real long chats:** 3.0 was verified in a harness. Nobody has yet reviewed a real long tool-heavy chat in Open WebUI for repeated work.
 - **Steady Vision on Gemma** and with several images: untested.
-- **Skill list size:** with built-in skills on, about 155 skills (about 17k tokens) are sent with every request, which slows agent loops. Undecided whether to trim the list.
+- **Skill list size:** Context Trim 3.1 retained all 155 IDs in a catalog replay. Check actual skill selection and prompt counts in a live chat.
 - **Old chat attachments** keep vectors from the previous embedding model; re-attaching re-indexes them.
-- **`pip` in Open WebUI's environment** may vanish on upgrade, which breaks plugin requirement installs again.
+- **`pip` in Open WebUI's environment** was restored again on 2026-12-20. Check it after upgrades.
 - **Unused capabilities:** the Open Terminal server, folders (for per-project memory) and automations are configured or available, but unused.

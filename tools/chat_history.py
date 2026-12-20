@@ -1,7 +1,7 @@
 """
 title: Chat History
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 description: Lets the model look up parts of the current chat that the Context Trim filter shortened or removed to save context - search them by words, or read one message in full by its number. Needs the Context Trim filter, which stores them.
 """
 
@@ -64,7 +64,8 @@ class Tools:
         data = self._load(__metadata__)
         if not data:
             return "Nothing from this chat has been removed or shortened, so everything is still in the conversation above."
-        words = list(dict.fromkeys(w for w in re.findall(r"\w+", str(query).lower()) if len(w) > 1))
+        phrase = str(query).strip().lower()
+        words = list(dict.fromkeys(w for w in re.findall(r"\w+", phrase) if len(w) > 1))
         if not words:
             return "Error: give at least one search word."
         scored = []
@@ -73,18 +74,19 @@ class Tools:
             hits = [w for w in words if w in low]
             if hits:
                 score = len(hits) * 10 + sum(min(low.count(w), 5) for w in hits)
-                scored.append((score, int(number), number, entry, hits))
+                at = low.find(phrase)
+                scored.append((at >= 0, score, int(number), number, entry, hits, at))
         if not scored:
             numbers = sorted(int(n) for n in data)
             return f"No stored message contains those words. Stored messages: {numbers[0]} to {numbers[-1]} ({len(numbers)} in total). Try other words."
-        scored.sort(key=lambda x: (-x[0], -x[1]))
+        scored.sort(key=lambda x: x[:3], reverse=True)
         out = []
         size = self.valves.snippet_chars
-        for _, _, number, entry, hits in scored[: self.valves.max_results]:
+        for _, _, _, number, entry, hits, at in scored[: self.valves.max_results]:
             text = entry["text"]
-            low = text.lower()
-            # Show the place where the rarest matched word first appears.
-            at = min((low.find(w) for w in hits), default=0)
+            if at < 0:
+                low = text.lower()
+                at = low.find(min(hits, key=low.count))
             start = max(at - size // 3, 0)
             piece = text[start : start + size].strip()
             out.append(f"{self._label(number, entry)}:\n{'...' if start else ''}{piece}{'...' if start + size < len(text) else ''}")

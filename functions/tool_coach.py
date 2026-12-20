@@ -1,12 +1,14 @@
 """
 title: Tool Coach
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 required_open_webui_version: 0.5.0
 description: Gets local models to actually use what they have. Adds short rules on when to call tools and load skills, and marks each user message with the tools and skills that fit it, picked by matching the message against their descriptions. The marks are the same on every turn, so the prompt cache is kept.
 """
 
+from collections import Counter
 import inspect
+import json
 import logging
 import re
 import time
@@ -21,16 +23,12 @@ HINT = "[Hint:"
 
 RULES = (
     f"{MARK}\n"
-    "- A tool result beats a guess. Call a tool for arithmetic, dates, current facts, web pages, files, "
-    "saved notes or memories, and anything else you cannot know for sure.\n"
-    "- Skills are instruction packs for a kind of task. When a task matches a skill's description, "
-    "load it with view_skill first, then follow it.\n"
-    "- Just make the call. Do not ask for permission, and do not describe a call instead of making it.\n"
-    "- Chain calls when one result is needed for the next. Several tools in one answer is normal.\n"
-    "- After a result, check that it answers the question. If a call fails, read the error, fix the "
-    "arguments and try once more; then say plainly what failed.\n"
-    "- Never invent a tool name or a tool result. If nothing fits, answer normally.\n"
-    "- A line starting with [Hint: in a user message names tools or skills that may fit. It is a suggestion, not an order."
+    "- Use available tools for exact calculations, dates, current facts and external data. Answer directly otherwise.\n"
+    "- [Hint: ...] lists candidates. For a relevant skill, call view_skill with its ID first.\n"
+    "- Make the call instead of announcing it. Use its result for the next step.\n"
+    "- Check results against the request. Retry only after correcting a specific error. "
+    "If still blocked, explain what failed. Never invent results.\n"
+    "- Finish with the answer, evidence and any important uncertainty."
 )
 
 STOP = set(
@@ -41,7 +39,7 @@ STOP = set(
     "tool tools skill skills call calls let lets them it's etc both either before after over under same new own "
     "something anything everything help helps please tell show know see say find way thing things explain work works "
     "working write writing fix build got goes going keep keeps data file files text next now here still really very "
-    "much many well good better best right wrong sure okay yes shows showing look looks try tried".split()
+    "difference much many well good better best right wrong sure okay yes shows showing look looks try tried".split()
 )
 
 # Addresses, dates and links contain "/" and "-" without being arithmetic.
@@ -57,6 +55,17 @@ INTENTS = (
     (re.compile(r"\b(last time|earlier chat|previous chat|we talked|i told you|you know about)\b", re.I), "recall memory search"),
     (re.compile(r"\bCVE-\d{4}-\d+\b", re.I), "cve vulnerability lookup"),
     (re.compile(r"\b(nmap|masscan|port scan|open ports?)\b", re.I), "pentest methodology scan"),
+)
+
+
+# Strong cues should outrank incidental words in large catalogs ("time" in "last time").
+DIRECT = (
+    (r"\b(?:what(?:'s| is) the time|what time|current (?:time|date)|today['’]s date|what day is it)\b", "current_time"),
+    (r"\bdays (?:until|since|between|from)\b", "date_difference date_diff"),
+    (r"\b(?:last time|earlier chat|previous chat|i told you|did i tell you)\b", "recall"),
+    (r"\b(?:sort|deduplicate|alphabetize)\b.{0,50}\b(?:list|lines|alphabetically)\b", "transform_lines"),
+    (r"\b(?:regex|regular expression)\b", "regex-builder regex_find"),
+    (r"\b(?:read|summari[sz]e)\b.{0,100}https?://|https?://\S+.{0,80}\bsummari[sz]e\b", "read_webpage fetch_page"),
 )
 
 
@@ -127,15 +136,17 @@ class Filter:
 
                 for s in await _maybe(Skills.get_skills(user_id=user_id)) or []:
                     if getattr(s, "is_active", True) and getattr(s, "name", ""):
-                        entries.append(("skill", s.name, _words(s.name.replace("-", " ")), _words(str(getattr(s, "description", "") or ""))))
+                        sid = getattr(s, "id", None) or s.name
+                        entries.append(("skill", sid, _words(f"{sid} {s.name}"), _words(str(getattr(s, "description", "") or ""))))
             except Exception:
                 log.debug("tool_coach: could not read skills", exc_info=True)
         # A word that most entries share says nothing about which one fits.
         if len(entries) >= 5:
-            common = {w for w in set().union(*(e[3] for e in entries)) if sum(w in e[3] for e in entries) > len(entries) * 0.4}
+            counts = Counter(w for entry in entries for w in entry[3])
+            common = {w for w, count in counts.items() if count > len(entries) * 0.4}
             entries = [(k, n, nw, dw - common) for k, n, nw, dw in entries]
-        every = set().union(*(e[2] | e[3] for e in entries)) if entries else set()
-        rare = {w for w in every if sum(w in e[2] or w in e[3] for e in entries) <= 3}
+        counts = Counter(w for entry in entries for w in entry[2] | entry[3])
+        rare = {w for w, count in counts.items() if count <= 3}
         if len(self._catalogs) > 64:
             self._catalogs.clear()
         self._catalogs[key] = (time.time(), (entries, rare))
@@ -149,10 +160,16 @@ class Filter:
                 words |= {_stem(w) for w in extra.split()}
         if not words:
             return ""
+        preferred = {name for pattern, names in DIRECT if re.search(pattern, text, re.I) for name in names.split()}
         scored = []
         for kind, name, name_words, desc_words in entries:
             # A word that only a few entries use says more than one that many share.
             score = 2 * len(words & name_words) + sum(1 if w in rare else 0.5 for w in words & (desc_words - name_words))
+            if name in preferred:
+                score += 6
+            elif score == 2 and not (words & name_words & rare):
+                # A single common name token or weak description overlap is ambiguous.
+                score = 1.5
             if score >= self.valves.min_score:
                 scored.append((score, kind, name))
         if not scored:
@@ -166,7 +183,7 @@ class Filter:
         if tools:
             parts.append("tools " + ", ".join(tools))
         if skills:
-            parts.append("skills " + ", ".join(skills) + " (load with view_skill first)")
+            parts.extend(f"view_skill(id={json.dumps(sid, ensure_ascii=False)})" for sid in skills)
         return f"{HINT} these may fit this message: {'; '.join(parts)}. Use them if they help.]"
 
     async def inlet(

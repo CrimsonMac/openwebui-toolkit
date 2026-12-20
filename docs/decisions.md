@@ -53,3 +53,8 @@ Rules the code and setup depend on, with the reason for each. Change one only on
     - Background subagents are disabled, because a headless run cut them off.
 27. **Stuck detection nudges; it never stops the task.** The agent is told to record failed approaches in `PROGRESS.md` and switch approach. Failures are kept by the server and repeated in every auto-continue, so a context summary cannot erase them.
 28. **Pause wraps up in at most 8 steps.** With 30 steps, a stuck agent used the wrap-up for 30 more retries.
+
+## Skill discovery and recovery
+
+29. **Keep the IDs in oversized skill lists when they fit.** Removing the middle hides callable skills. Use a stable order and shorten descriptions so tool rounds can reuse the same prefix.
+30. **Flag gaps in rolling summaries.** A failed update can leave an older note looking current. Point to recent archive numbers without copying raw tool output into the system message.

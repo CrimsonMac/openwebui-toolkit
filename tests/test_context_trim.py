@@ -316,7 +316,7 @@ def test_note_is_kept_when_state_is_lost():
     assert again[0]["content"].count(ct.NOTE_OPEN) == 1 and "SUMMARY#" in again[0]["content"]
 
 
-def test_summary_failure_falls_back_to_dropping():
+def test_summary_failure_points_to_recent_evidence():
     global fail_summaries
     fail_summaries = True
     try:
@@ -326,8 +326,27 @@ def test_summary_failure_falls_back_to_dropping():
     finally:
         fail_summaries = False
     assert est(f, out) <= 20000
-    assert "No summary is available" in out[0]["content"]
+    note = out[0]["content"]
+    assert "Summary incomplete" in note and "question 0" not in note
+    number = int(note.split("user #")[-1].split(",")[0].split()[0])
+    entry = asyncio.run(load_tool().read_chat_message(number, __metadata__={"chat_id": "fail"}))
+    assert "question " in entry
+    assert call(f, "request", out, "fail") == out
     assert any("summary failed" in e["data"]["description"] for e in events)
+
+
+def test_failed_refresh_flags_stale_summary_and_respects_disabled_archive():
+    f = new_filter(token_budget=20000, overhead_tokens=0, archive=False)
+    first = run(f, convo(20), "stale")
+    previous = f._get_state("stale")["summary"]
+    assert previous
+    async def down(*args):
+        raise RuntimeError("offline")
+    f._summarize = down
+    out = run(f, first + convo(20)[1:], "stale")
+    note = out[0]["content"]
+    assert previous in note and "Summary incomplete" in note
+    assert "Recent messages" not in note and "still stored" not in note
 
 
 def test_images_stripped_from_old_messages_only():
@@ -520,6 +539,33 @@ def load_tool():
     return mod.Tools()
 
 
+def test_skill_catalog_keeps_ids_and_archives_descriptions():
+    f = new_filter(token_budget=100000)
+    rows = [
+        f"<skill>\n<id>skill-{i}</id>\n<name>Title {i}</name>\n"
+        f"<description>Find records. {'Details ' * 60}needle-{i}</description>\n</skill>\n"
+        for i in range(155)
+    ]
+    text = "<available_skills>\n" + "".join(rows) + "</available_skills>"
+    msgs = [
+        {"role": "user", "content": "help"},
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "list_available_skills"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": text},
+    ]
+    out = call(f, "request", msgs, "catalog")
+    index = out[-1]["content"]
+    assert all(f"skill-{i} (Title {i}) | Find records." in index for i in range(155))
+    assert ct._count_tokens(index) < 8000 and "needle-70" not in index
+    assert call(f, "request", out, "catalog") == out
+    assert call(f, "request", msgs, "catalog") == out
+    found = asyncio.run(load_tool().search_chat_history("needle-70", __metadata__={"chat_id": "catalog"}))
+    assert "needle-70" in found
+    assert not ct._skill_index(text.replace("<name>", "<unknown>", 1), 30000)
+    assert not ct._skill_index(text, 200)
+    msgs[1]["tool_calls"][0]["function"]["name"] = "fetch"
+    assert "Available skills: view_skill" not in run(f, msgs, "other")[-1]["content"]
+
+
 def test_huge_tool_result_is_cut_on_arrival_and_stays_readable():
     f = new_filter(token_budget=200000, max_tool_result_tokens=2000)
     page = "PAGE START " + "x" * 50000 + " NEEDLE-4711 " + "y" * 50000 + " PAGE END"
@@ -550,6 +596,17 @@ def test_shortening_gives_the_same_text_from_either_starting_point():
     via_capped = f._shorten("same", capped, 1200)
     assert direct["content"] == via_capped["content"]
     assert f._shorten("same", direct, 1200) is direct
+
+
+def test_search_prefers_exact_phrase_then_rare_word():
+    tool = load_tool()
+    tool._load = lambda _: {
+        "1": {"role": "tool", "text": "build " * 300 + "build 4711 completed"},
+        "2": {"role": "tool", "text": "build " * 300 + "failed " + "4711 " * 20},
+    }
+    tool.valves.max_results = 1
+    assert "build 4711 completed" in asyncio.run(tool.search_chat_history("build 4711"))
+    assert "4711" in asyncio.run(tool.search_chat_history("4711 build"))
 
 
 def test_removed_messages_stay_searchable():

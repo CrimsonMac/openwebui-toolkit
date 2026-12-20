@@ -5,6 +5,7 @@
 The tests are plain Python scripts with no test framework. Run them all:
 
 ```bash
+export PYTHONDONTWRITEBYTECODE=1
 for t in tests/test_*.py tests/check_repo.py; do python "$t" || break; done
 ```
 
@@ -15,10 +16,10 @@ for t in tests/test_*.py tests/check_repo.py; do python "$t" || break; done
 | File | Covers |
 |---|---|
 | `check_repo.py` | Import shape:<br>• each skill folder has `SKILL.md` with a matching name and a description, and every script it mentions exists<br>• each function and tool has its metadata header and class<br>• f-strings are 3.11-safe<br>• `prompts.json` has the fields the importer needs<br>• knowledge files have a title, sections and a sane size |
-| `test_context_trim.py` | Context Trim against a simulator of Open WebUI 0.13's calls: `inlet` and `request` on the first request, `request` on each tool round. Includes a simulated 366-request agent session at a 131k context. |
+| `test_context_trim.py` | Context Trim against a simulator of Open WebUI 0.13's calls: `inlet` and `request` on the first request, `request` on each tool round. Includes a simulated 366-request agent session at a 131k context, large skill catalogs, summary failures and Chat History snippet retrieval. |
 | `test_functions.py` | The smaller filters, actions and pipes. Checks that every filter hook skips PC Agent chats. |
 | `test_memory.py` | The Memory tool and Auto Memory, which share one store. |
-| `test_coach.py` | Tool Coach hint matching. |
+| `test_coach.py` | Tool Coach hint matching, including skill IDs that differ from names. |
 | `test_pc_agent.py` | The PC Agent pipe and server, with a fake agent that prints the agent's stream-json. Covered behaviours: hang, announce-and-stop, crash, rejection, slow, blocked, mid-run messages, pause, `/stop`, stuck detection. |
 | `test_web_inspector.py` | Web Inspector against a local site: login, cookies, redirects, a section that answers missing pages with 200, and TLS when `openssl` is installed. |
 | `test_security.py` | Security tools and the knowledge uploader. |
@@ -57,3 +58,9 @@ The owner works on the same machine, and a big model fills most of its RAM and V
 5. Afterwards, unload the model and check that no `llama-server` is left running.
 
 Prefer the stub tests, or the small task model, whenever they can answer the question.
+
+## 2026-12-20 skill and retrieval checks
+
+- Replayed a 155-entry catalog in the native tool-result format with the default 8,000-token single-result limit. The original manifest was 70,266 characters. Version 3.0 retained 61 complete IDs in 30,427 characters. Version 3.1 retained 155 in 17,460 characters. Estimated costs were 8,443 and 4,509 tokens respectively. These are filter estimates, separate from backend usage.
+- Small-model harness with qwen3.5:2b, thinking off, seed 42, two sample tools. The calculator and direct writing examples both kept the intended behavior with 98 fewer prompt tokens per request. A display-name hint produced an announcement and a bare ID hint led to a stray word in the ID. With explicit call syntax, the model emitted all three requested skill IDs correctly. These checks cover tool selection only. No live chat or large-model quality claim.
+- The archive regression originally returned the first common word far from the requested identifier. Now exact phrases rank first. If words are separated, the excerpt targets the least frequent matching word.

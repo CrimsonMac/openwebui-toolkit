@@ -75,9 +75,34 @@ def test_hints_name_what_fits():
     assert "recall" in hint(F, "what was the name of the server I told you about last time?")
     assert "cve_lookup" in hint(F, "is CVE-2024-3094 serious?")
     h = hint(F, "I need a regex that matches a date pattern")
-    assert "skills regex-builder (load with view_skill first)" in h
+    assert 'view_skill(id="regex-builder")' in h
     assert "docker-troubleshooting" in hint(F, "my docker compose containers crash on start")
     assert "sql-writing" not in hint(F, "write a SQL query to speed up"), "inactive skills are not offered"
+
+
+def test_hint_uses_id_even_when_matching_the_display_name():
+    SKILLS.append(types.SimpleNamespace(id="table-helper", name="Spreadsheet Wizard", description=""))
+    try:
+        h = hint(coach.Filter(), "spreadsheet wizard")
+        assert 'view_skill(id="table-helper")' in h and "Spreadsheet Wizard" not in h
+    finally:
+        SKILLS.pop()
+
+
+def test_direct_requests_beat_incidental_matches():
+    f = coach.Filter()
+    names = ["current_time", "date_difference", "recall", "list_links", "transform_lines"]
+    entries = [("tool", n, coach._words(n), set()) for n in names]
+    entries.append(("skill", "time-series", {"time", "series"}, set()))
+    for text, wanted in [
+        ("what time is it in Tokyo?", "current_time"),
+        ("how many days until Friday?", "date_difference"),
+        ("what did I tell you last time?", "recall"),
+        ("sort this list alphabetically", "transform_lines"),
+    ]:
+        assert f"tools {wanted}." in f._hint(text, entries, set())
+    assert not f._hint("explain the difference between HTTP and HTTPS", entries, {"difference"})
+    assert not f._hint("sort this list alphabetically", [], set())
 
 
 def test_no_hint_when_nothing_fits():

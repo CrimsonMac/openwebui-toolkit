@@ -1,7 +1,7 @@
 """
 title: Context Trim
 author: Crimson
-version: 3.0.0
+version: 3.1.0
 required_open_webui_version: 0.5.0
 description: Keeps long agentic chats inside the context window without losing the thread. Works on every tool round, not only on the first request of a turn. Old tool results are shortened first, then the oldest work is folded into a rolling summary while the current request stays pinned. Everything removed stays readable through the Chat History tool, and token estimates are corrected from the real counts the backend reports.
 """
@@ -73,6 +73,43 @@ PRUNED = (
     "read_chat_message(number={k}) if you have the chat history tool, or call the tool again ...]\n"
 )
 _PRUNED_RE = re.compile(r"\n\[\.\.\. part of this tool result was removed to save context\. Full text: read_chat_message\(number=(\d+)\)[^\]]*\]\n")
+
+
+_SKILL = re.compile(
+    r"<skill>\n<id>([^<>\n]+)</id>\n<name>([^<>\n]+)</name>\n"
+    r"<description>(.*?)</description>\n</skill>\n", re.DOTALL
+)
+
+
+def _skill_index(text: str, keep: int) -> str:
+    """Only compact a complete Open WebUI catalog. Never return a partial list of IDs."""
+    start, end = "<available_skills>\n", "</available_skills>"
+    if not text.startswith(start) or not text.endswith(end):
+        return ""
+    body = text[len(start):-len(end)]
+    rows = []
+    pos = 0
+    while pos < len(body):
+        match = _SKILL.match(body, pos)
+        if not match:
+            return ""
+        sid, name, desc = match.groups()
+        if "<skill>" in desc or "</skill>" in desc:
+            return ""
+        label = sid if sid == name else f"{sid} ({name})"
+        rows.append((label, " ".join(desc.split())))
+        pos = match.end()
+    header = "Available skills: view_skill id (optional name) | description excerpt"
+    room = keep - len(header) - sum(len(label) + 4 for label, _ in rows)
+    if not rows or room < 0:
+        return ""
+    width = min(96, room // len(rows))
+    lines = [header]
+    for label, desc in rows:
+        if len(desc) > width:
+            desc = desc[:width - 1].rsplit(" ", 1)[0] + "…" if width else ""
+        lines.append(f"{label} | {desc}")
+    return "\n".join(lines)
 
 
 _ALNUM = re.compile(r"[^\W_]+", re.UNICODE)
@@ -583,7 +620,7 @@ class Filter:
         except OSError as e:
             log.warning("context_trim: could not write the archive: %s", e)
 
-    def _shorten(self, chat_id: str, m: dict, keep: int) -> dict:
+    def _shorten(self, chat_id: str, m: dict, keep: int, catalog: bool = False) -> dict:
         """Tool message with the middle of a long result removed.
 
         Gives the same text whether it starts from the original result or from a copy that
@@ -599,8 +636,14 @@ class Filter:
         else:
             if len(text) <= keep + 300:
                 return m
-            head = tail = text
             number = self._archive_add(chat_id, m)
+            index = _skill_index(text, keep) if catalog else ""
+            if index:
+                # The normal archive marker also prevents re-indexing on the next round.
+                split = index.find("\n", len(index) * 7 // 10)
+                if split > 0:
+                    return {**m, "content": index[:split] + PRUNED.format(k=number) + index[split:]}
+            head = tail = text
         h = int(keep * 0.7)
         t = keep - h
         return {**m, "content": f"{head[:h]}{PRUNED.format(k=number)}{tail[len(tail) - t:]}"}
@@ -681,6 +724,10 @@ class Filter:
                 if m.get("role") == "tool":
                     # What a tool returned is part of what was done; an excerpt is enough.
                     role = f"TOOL RESULT ({m.get('name') or 'tool'})"
+                    if t.startswith("Available skills: view_skill id"):
+                        t = "[skill catalog]"
+                    else:
+                        t = _PRUNED_RE.sub(r" [archive #\1] ", t)
                     t = _middle_cut(t, min(per_msg, 2000))
                 for call in m.get("tool_calls") or []:
                     fn = (call or {}).get("function") or {}
@@ -821,7 +868,7 @@ class Filter:
     def _note(dropped: int, summary: str) -> str:
         head = (
             f"{NOTE_OPEN}\nThe first {dropped} messages of this conversation were removed to fit the context window. "
-            "Their full text is still stored: if you need an exact detail from them and have the chat history tool, "
+            "If you need an exact detail and have access to the chat archive, "
             "use search_chat_history or read_chat_message instead of guessing or repeating the work. "
             "Work listed below as done is finished: do not do it again, continue from the current state."
         )
@@ -989,10 +1036,19 @@ class Filter:
         # One oversized tool result is cut the moment it shows up, and the same way on every
         # later request, so it never costs the prompt cache.
         if v.max_tool_result_tokens > 0:
+            catalogs = {
+                call["id"] for m in conv if m.get("role") == "assistant"
+                for call in m.get("tool_calls") or []
+                if isinstance(call, dict) and call.get("id")
+                and (call.get("function") or {}).get("name") == "list_available_skills"
+            }
             for i in range(cut, len(conv)):
                 if conv[i].get("role") == "tool":
                     dense = _chars_per_token(_text(conv[i].get("content")))
-                    work[i] = self._shorten(chat_id, work[i], int(v.max_tool_result_tokens * dense))
+                    work[i] = self._shorten(
+                        chat_id, work[i], int(v.max_tool_result_tokens * dense),
+                        catalog=conv[i].get("tool_call_id") in catalogs,
+                    )
 
         # Tool results shortened on an earlier request stay shortened, in exactly the same way.
         prune = cut
@@ -1100,9 +1156,14 @@ class Filter:
 
             if new_cut > cut:
                 gone = work[cut:new_cut]
+                references = []
                 for m in gone:
-                    if not _PRUNED_RE.search(_text(m.get("content"))):
-                        self._archive_add(chat_id, m)
+                    mark = _PRUNED_RE.search(_text(m.get("content"))) if m.get("role") == "tool" else None
+                    number = int(mark.group(1)) if mark else self._archive_add(chat_id, m)
+                    if number and self._archive_on(chat_id):
+                        role = m.get("role")
+                        if role in ("user", "assistant", "tool"):
+                            references.append(f"{role} #{number}")
                 failed = False
                 if v.summarize and request is not None:
                     await self._status(emit, f"Condensing {len(gone)} older messages…", done=False)
@@ -1121,7 +1182,15 @@ class Filter:
                         )
                     except Exception as e:
                         failed = True
-                        log.warning("context_trim: summary failed, dropping instead: %s", e)
+                        log.warning("context_trim: summary failed: %s", e)
+                        # No raw user or tool text in the system prompt. Point to recent
+                        # evidence so a failed refresh cannot pass as a current summary.
+                        gap = "Summary incomplete. Check missing work before repeating it."
+                        if references:
+                            gap += " Recent messages (read_chat_message): " + ", ".join(references[-8:])
+                        room = max(0, cap * 4 - len(gap) - 48)
+                        previous = _middle_cut(summary, room) if room else ""
+                        summary = (previous + "\n" + gap).strip()
                 dropped_total += new_cut - cut
                 cut = new_cut
                 prune = max(prune, cut)
@@ -1134,7 +1203,7 @@ class Filter:
                 }
                 self._put_state(chat_id, st)
                 after = total(cut, dropped_total, note_raw(dropped_total, summary))
-                how = "dropped (summary failed)" if failed else (
+                how = "removed (summary failed, note incomplete)" if failed else (
                     "summarized" if v.summarize and request is not None else "dropped"
                 )
                 await self._status(

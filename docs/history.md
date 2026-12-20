@@ -171,3 +171,10 @@ What was built:
 
 - Added `docs/`, documenting everything from the start of the project.
 - Every change now updates them; see [README.md](README.md).
+
+## 2026-12-20: Skill discovery and chat history retrieval
+
+- Context Trim 3.1.0 keeps an index of oversized skill lists. The old head and tail cut retained only 61 of 155 IDs in a replay. The index kept all 155 and reduced the estimated cost from 8,443 to 4,509 tokens. Failed summaries now flag missing work and include recent archive references when available.
+- Tool Coach 1.1.0 uses explicit skill IDs, shorter instructions and stronger cues for common tasks. Replaced repeated vocabulary scans with document frequency counts. A small-model test caught an extra word copied into a skill ID. Explicit call syntax passed three retests.
+- Chat History 1.1.0 prioritizes exact phrases and anchors other snippets on a rare term. Previously a common word could put the matching identifier outside the snippet.
+- All ten test scripts and the repository checker passed. Deployed after a backup and rehearsal. Verified stored code, settings, server health, catalog replay and archive readback. Full chat behavior remains unverified. Restored missing pip after startup reported a dependency installation failure. The requirements were already present.
