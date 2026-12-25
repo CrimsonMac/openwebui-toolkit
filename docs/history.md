@@ -191,6 +191,8 @@ What was built:
 
 ## 2026-12-25: Project audit, part 1: skills, presets and docs
 
+**Commits:** `9b7a1d6`
+
 - **Asked:** check that the whole project is set up correctly. Every file was reviewed, and the installed copies, the model settings and the logs were compared with the docs. No model was loaded.
 - **Skill scripts fixed** (each bug reproduced first, then covered by `tests/test_skill_scripts.py`):
   - The CSV profiler read `1,234` as 1.234. It now reads one comma followed by exactly three digits as a thousands separator.
@@ -203,6 +205,8 @@ What was built:
 - **Verified:** unit only. The installed copies of the changed skills and knowledge files were not updated.
 
 ## 2026-12-25: Project audit, part 2: context and memory
+
+**Commits:** `c615b48`
 
 Each defect was reproduced with a stub first and now has a regression test. Not deployed; no real model was involved.
 
@@ -220,6 +224,8 @@ Each defect was reproduced with a stub first and now has a regression test. Not 
 - **Known and left alone:** archives and trim state of deleted chats are never cleaned up.
 
 ## 2026-12-25: Project audit, part 3: tools, small functions and PC Agent
+
+**Commits:** `27a1f62`
 
 Each defect was reproduced first and has a regression test. Not deployed.
 
