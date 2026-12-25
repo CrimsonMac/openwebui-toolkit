@@ -1,12 +1,13 @@
 """
 title: Auto Memory
 author: Crimson
-version: 1.1.0
+version: 1.2.0
 required_open_webui_version: 0.5.0
 description: Long-term memory that fills itself. When a chat has been idle for a while, the new turns are read once and lasting facts are saved; "/remember ..." saves at once. Saved memories are shown to the model at the start of later chats. Chats inside a folder get that folder's own project memory on top of the global one. Shares its store with the Memory tool.
 """
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -31,7 +32,8 @@ _NOISE = re.compile(
     r"<think>.*?</think>|<details\b[^>]*type=\"(?:reasoning|tool_calls|code_interpreter)\"[^>]*>.*?</details>",
     re.DOTALL | re.IGNORECASE,
 )
-_SECRET = re.compile(r"(?i)\b(?:password|passwd|passphrase|api[ _-]?key|secret|token|private key)\b\s*(?:is|=|:)")
+_SECRET = re.compile(r"(?i)\b(?:password|passwd|passphrase|api[ _-]?key|secret|token|private key)\b(?:\s+(?:for|on|at)\b[^.:=\n]{0,40}?)?\s*(?:is\b|=|:)")
+MAX_CHARS = 600  # length of one memory
 _LOCK = threading.Lock()
 
 EXTRACT_SYSTEM = (
@@ -85,7 +87,37 @@ def _writing(path):
 
 
 def _slug(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:60]
+    """Id of a project. Names that only differ in symbols or use another alphabet must not share one."""
+    name = " ".join(str(name or "").casefold().split())
+    slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")
+    if len(slug) > 60 or re.search(r"[^a-z0-9\s._,:()\[\]/-]", name):
+        slug = f"{slug[:50]}-{hashlib.blake2b(name.encode('utf-8', 'ignore'), digest_size=4).hexdigest()}".strip("-")
+    return slug
+
+
+def _read_store(path: str, for_writing: bool = False) -> dict:
+    """The memories of one user. A file that cannot be read must never be replaced by an empty one."""
+    data = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"seq": 0, "items": []}
+    except ValueError:
+        pass
+    except OSError:
+        if for_writing:
+            raise
+        return {"seq": 0, "items": []}
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        if for_writing:
+            os.replace(path, f"{path}.corrupt-{int(time.time())}")
+        return {"seq": 0, "items": []}
+    for m in data["items"]:
+        # Before 1.2, "C++" and "C#" shared the id "c", and names without a-z had none and counted as global.
+        if m.get("project_name"):
+            m["project"] = _slug(m["project_name"])
+    return data
 
 
 def _safe(s: Any) -> str:
@@ -159,6 +191,7 @@ class Filter:
         self.valves = self.Valves()
         self._seq: dict = {}  # chat_id -> counter, bumped on every message; an idle task quits if it changed
         self._tasks: dict = {}
+        self._temporary: dict = {}  # state of temporary chats, which never goes to disk
         self._options: dict = {}  # chat_id -> load options of the chat's last request
 
     # ------------------------------------------------------------------ storage
@@ -166,15 +199,8 @@ class Filter:
     def _store_path(user_id: str) -> str:
         return os.path.join(_base(), f"{_safe(user_id) or 'default'}.json")
 
-    def _load(self, user_id: str) -> dict:
-        try:
-            with open(self._store_path(user_id), encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("items"), list):
-                return data
-        except (OSError, ValueError):
-            pass
-        return {"seq": 0, "items": []}
+    def _load(self, user_id: str, for_writing: bool = False) -> dict:
+        return _read_store(self._store_path(user_id), for_writing)
 
     def _save(self, user_id: str, data: dict) -> None:
         os.makedirs(_base(), exist_ok=True)
@@ -188,6 +214,8 @@ class Filter:
         return os.path.join(_base(), "chats", f"{_safe(chat_id)}.json")
 
     def _chat_state(self, chat_id: str) -> dict:
+        if chat_id.startswith("local:"):
+            return dict(self._temporary.get(chat_id) or {})
         try:
             with open(self._chat_path(chat_id), encoding="utf-8") as f:
                 st = json.load(f)
@@ -196,6 +224,11 @@ class Filter:
             return {}
 
     def _put_chat_state(self, chat_id: str, st: dict) -> None:
+        if chat_id.startswith("local:"):
+            self._temporary[chat_id] = dict(st)
+            while len(self._temporary) > 200:
+                self._temporary.pop(next(iter(self._temporary)))
+            return
         try:
             os.makedirs(os.path.join(_base(), "chats"), exist_ok=True)
             path = self._chat_path(chat_id)
@@ -208,11 +241,12 @@ class Filter:
     def _add(self, user_id: str, entries: list, project: tuple, source: str, chat_id: str = "", shown=None) -> list:
         """entries: (kind, id_or_None, text) with kind GLOBAL, PROJECT or UPDATE. Returns the texts saved."""
         saved = []
+        changed = False
         now = time.time()
         with _writing(self._store_path(user_id)):
-            data = self._load(user_id)
+            data = self._load(user_id, for_writing=True)
             for kind, ref, text in entries:
-                text = " ".join(text.split())[:600]
+                text = " ".join(text.split())[:MAX_CHARS]
                 if len(text) < 8 or _SECRET.search(text):
                     continue
                 if kind == "UPDATE":
@@ -241,6 +275,9 @@ class Filter:
                 )
                 if twin is not None:
                     twin["updated"] = now
+                    if source == "user":
+                        twin["source"] = source  # confirmed by hand, so no longer first in line to be dropped
+                    changed = True
                     continue
                 data["seq"] = int(data.get("seq", 0)) + 1
                 data["items"].append(
@@ -261,7 +298,7 @@ class Filter:
                 auto = sorted((m for m in data["items"] if m.get("source") == "auto"), key=lambda m: m.get("updated", 0))[:extra]
                 gone = {m["id"] for m in auto}
                 data["items"] = [m for m in data["items"] if m["id"] not in gone]
-            if saved or extra > 0:
+            if saved or changed or extra > 0:
                 self._save(user_id, data)
         return saved
 
@@ -398,7 +435,7 @@ class Filter:
     def _parse(reply: str, has_project: bool, limit: int) -> list:
         out = []
         for line in reply.splitlines():
-            line = line.strip().lstrip("-*• ").strip()
+            line = line.replace("**", "").strip().lstrip("-*• ").strip()
             m = re.match(r"(?i)^(GLOBAL|PROJECT|UPDATE)\s*#?(\d+)?\s*:\s*(.+)$", line)
             if not m:
                 continue
@@ -503,9 +540,15 @@ class Filter:
                 hit = REMEMBER.match(last["content"])
                 if hit:
                     kind = "PROJECT" if project[0] else "GLOBAL"
-                    saved = self._add(user_id, [(kind, None, hit.group(1))], project, "user", chat_id)
                     where = f'project "{project[1]}"' if project[0] else "global"
-                    note = f"saved to {where} memory" if saved else "already in memory or not saveable"
+                    try:
+                        saved = self._add(user_id, [(kind, None, hit.group(1))], project, "user", chat_id)
+                        note = f"saved to {where} memory" if saved else "already in memory or not saveable"
+                        if saved and len(" ".join(hit.group(1).split())) > MAX_CHARS:
+                            note += f", but only its first {MAX_CHARS} characters. Longer texts must be saved in parts"
+                    except OSError:
+                        log.exception("auto_memory: the memory file could not be read or written")
+                        note = "not saved, because the memory file could not be read or written"
                     last["content"] = f"{hit.group(1).strip()}\n\n[This was {note}. Confirm in one short sentence.]"
 
             st = self._chat_state(chat_id) if chat_id else {}

@@ -16,9 +16,9 @@ for t in tests/test_*.py tests/check_repo.py; do python "$t" || break; done
 | File | Covers |
 |---|---|
 | `check_repo.py` | Import shape:<br>• each skill folder has `SKILL.md` with a matching name and a description, and every script it mentions exists<br>• each function and tool has its metadata header and class<br>• f-strings are 3.11-safe: no backslash, comment, line break or enclosing quote inside an expression<br>• `prompts.json` has the fields the importer needs<br>• knowledge files have a title, sections and a sane size |
-| `test_context_trim.py` | Context Trim against a simulator of Open WebUI 0.13's calls: `inlet` and `request` on the first request, `request` on each tool round. Includes a simulated reply of 60 tool rounds at a 40,000-token budget, large skill catalogs, summary failures and Chat History snippet retrieval. |
+| `test_context_trim.py` | Context Trim against a simulator of Open WebUI 0.13's calls: `inlet` and `request` on the first request, `request` on each tool round. Includes a simulated reply of 60 tool rounds at a 40,000-token budget, large skill catalogs, summary failures, images during tool rounds, hints from other filters, oversized messages, two models in one chat, temporary chats, a damaged archive and Chat History snippet retrieval. |
 | `test_functions.py` | The smaller filters, actions and pipes. Checks that every `inlet`, `request` and `outlet` skips PC Agent chats. `stream` hooks are exempt: they only read token usage. |
-| `test_memory.py` | The Memory tool and Auto Memory, which share one store. |
+| `test_memory.py` | The Memory tool and Auto Memory, which share one store. Includes similar and non-Latin project names, unreadable files and temporary chats. |
 | `test_coach.py` | Tool Coach hint matching, including skill IDs that differ from names. |
 | `test_pc_agent.py` | The PC Agent pipe and server, with a fake agent that prints the agent's stream-json. Covered behaviours: hang, announce-and-stop, crash, rejection, slow, blocked, mid-run messages, pause, `/stop`, stuck detection. |
 | `test_web_inspector.py` | Web Inspector against a local site: login, cookies, redirects, a section that answers missing pages with 200, and TLS when `openssl` is installed. |

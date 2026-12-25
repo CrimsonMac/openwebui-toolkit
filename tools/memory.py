@@ -1,10 +1,11 @@
 """
 title: Memory
 author: Crimson
-version: 1.1.0
+version: 1.2.0
 description: Long-term memory the model can write to and search, kept per user and split into one global list plus one list per project. Shares its store with the Auto Memory filter, so both see the same memories. Works on its own too.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -46,7 +47,37 @@ def _writing(path):
 
 
 def _slug(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:60]
+    """Id of a project. Names that only differ in symbols or use another alphabet must not share one."""
+    name = " ".join(str(name or "").casefold().split())
+    slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")
+    if len(slug) > 60 or re.search(r"[^a-z0-9\s._,:()\[\]/-]", name):
+        slug = f"{slug[:50]}-{hashlib.blake2b(name.encode('utf-8', 'ignore'), digest_size=4).hexdigest()}".strip("-")
+    return slug
+
+
+def _read_store(path: str, for_writing: bool = False) -> dict:
+    """The memories of one user. A file that cannot be read must never be replaced by an empty one."""
+    data = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {"seq": 0, "items": []}
+    except ValueError:
+        pass
+    except OSError:
+        if for_writing:
+            raise
+        return {"seq": 0, "items": []}
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        if for_writing:
+            os.replace(path, f"{path}.corrupt-{int(time.time())}")
+        return {"seq": 0, "items": []}
+    for m in data["items"]:
+        # Before 1.2, "C++" and "C#" shared the id "c", and names without a-z had none and counted as global.
+        if m.get("project_name"):
+            m["project"] = _slug(m["project_name"])
+    return data
 
 
 def _norm(text: str) -> str:
@@ -89,15 +120,8 @@ class Tools:
         uid = re.sub(r"[^A-Za-z0-9_-]", "_", str((user or {}).get("id") or "default"))
         return os.path.join(_base(), f"{uid}.json")
 
-    def _load(self, user: dict) -> dict:
-        try:
-            with open(self._path(user), encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict) and isinstance(data.get("items"), list):
-                return data
-        except (OSError, ValueError):
-            pass
-        return {"seq": 0, "items": []}
+    def _load(self, user: dict, for_writing: bool = False) -> dict:
+        return _read_store(self._path(user), for_writing)
 
     def _save(self, user: dict, data: dict) -> None:
         os.makedirs(_base(), exist_ok=True)
@@ -150,7 +174,7 @@ class Tools:
         :return: Confirmation with the memory id.
         """
         text = " ".join(str(text or "").split())
-        if re.search(r"(?i)\b(?:password|passwd|passphrase|api[ _-]?key|secret|token|private key)\b\s*(?:is\b|=|:)", text):
+        if re.search(r"(?i)\b(?:password|passwd|passphrase|api[ _-]?key|secret|token|private key)\b(?:\s+(?:for|on|at)\b[^.:=\n]{0,40}?)?\s*(?:is\b|=|:)", text):
             return "Error: do not store secrets in memory."
         if len(text) < 8:
             return "Error: text is too short. Write the fact as a full sentence."
@@ -159,7 +183,10 @@ class Tools:
         slug, name = self._scope(project, __metadata__)
         now = time.time()
         with _writing(self._path(__user__)):
-            data = self._load(__user__)
+            try:
+                data = self._load(__user__, for_writing=True)
+            except OSError as e:
+                return f"Error: nothing was saved, the memory file cannot be read ({e.strerror})."
             for m in data["items"]:
                 if m.get("project", "") == slug and _norm(m["text"]) == _norm(text):
                     m.update(text=text, updated=now, source="tool")
@@ -209,12 +236,19 @@ class Tools:
         :param memory_id: The number of the memory, as shown by recall.
         :return: Confirmation.
         """
+        try:
+            memory_id = int(str(memory_id).strip().lstrip("#"))
+        except ValueError:
+            return "Error: memory_id must be the number shown by recall."
         with _writing(self._path(__user__)):
-            data = self._load(__user__)
-            keep = [m for m in data["items"] if m["id"] != int(memory_id)]
+            try:
+                data = self._load(__user__, for_writing=True)
+            except OSError as e:
+                return f"Error: nothing was deleted, the memory file cannot be read ({e.strerror})."
+            keep = [m for m in data["items"] if m["id"] != memory_id]
             if len(keep) == len(data["items"]):
                 return f"Error: there is no memory #{memory_id}. Call recall to see the ids."
-            gone = next(m for m in data["items"] if m["id"] == int(memory_id))
+            gone = next(m for m in data["items"] if m["id"] == memory_id)
             data["items"] = keep
             self._save(__user__, data)
         return f"Forgot memory #{memory_id}: {gone['text'][:120]}"

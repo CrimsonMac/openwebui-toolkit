@@ -217,7 +217,7 @@ def test_next_turn_continues_where_the_loop_stopped():
     calls.clear()
     f = new_filter(token_budget=12000, overhead_tokens=0)
     sim = Sim(f, "nextturn").turn("First job", rounds=40, result_size=3000)
-    state = dict(f._get_state("nextturn"))
+    state = dict(f._get_state("nextturn|big"))
     summaries = len(calls)
     assert state.get("anchor") and state.get("summary")
     before = sim.sent[-1]
@@ -225,7 +225,7 @@ def test_next_turn_continues_where_the_loop_stopped():
     first = sim.sent[len(sim.sent) - 2]
     assert first[: len(before)] == before, "the new turn must start with exactly what the model last read"
     assert len(calls) == summaries, "nothing is summarized again"
-    after = f._get_state("nextturn")
+    after = f._get_state("nextturn|big")
     assert after.get("anchor") == state["anchor"] and after.get("summary") == state["summary"], "state must not be reset"
     assert "First job" in text_of(first) and "Second job" in text_of(first)
 
@@ -287,11 +287,11 @@ def test_trims_whole_turns_and_summarizes():
 def test_edited_history_resets_state():
     f = new_filter(token_budget=20000, overhead_tokens=0)
     run(f, convo(20), "edit")
-    assert f._get_state("edit").get("anchor")
+    assert f._get_state("edit|big").get("anchor")
     other = [{"role": "system", "content": "You are helpful."}, {"role": "user", "content": "a new branch"}]
     out = run(f, other, "edit")
     assert out == other
-    assert not f._get_state("edit").get("anchor")
+    assert not f._get_state("edit|big").get("anchor")
 
 
 def test_state_survives_restart_and_old_state_is_ignored():
@@ -338,7 +338,7 @@ def test_summary_failure_points_to_recent_evidence():
 def test_failed_refresh_flags_stale_summary_and_respects_disabled_archive():
     f = new_filter(token_budget=20000, overhead_tokens=0, archive=False)
     first = run(f, convo(20), "stale")
-    previous = f._get_state("stale")["summary"]
+    previous = f._get_state("stale|big")["summary"]
     assert previous
     async def down(*args):
         raise RuntimeError("offline")
@@ -480,7 +480,7 @@ def test_estimate_follows_real_token_counts():
     over = [true(p) for p in sim.sent[3:] if true(p) > ctx - 4096]
     assert not over, f"prompts would overflow the context: {over}"
     assert 1.15 <= f._k("big") <= 1.45, f._k("big")
-    st = f._get_state("calib")
+    st = f._get_state("calib|big")
     assert 6000 <= f._overhead(st, "big") <= 14000, f._overhead(st, "big")
     # The learned factor is stored for the next start.
     assert 1.15 <= new_filter()._k("big") <= 1.45
@@ -488,9 +488,9 @@ def test_estimate_follows_real_token_counts():
 
 def test_usage_from_a_cut_prompt_is_not_trusted():
     f = new_filter()
-    f._pending["cutoff"] = ("big", 50000.0, False, 60000)
+    f._pending["cutoff|"] = ("cutoff", "big", 50000.0, False, 60000)
     f.stream({"usage": {"prompt_tokens": 59990}}, __metadata__={"chat_id": "cutoff"})
-    assert not f._get_state("cutoff").get("sample")
+    assert not f._get_state("cutoff|big").get("sample")
     # Events without usage, or odd shapes, pass through untouched.
     assert f.stream({"choices": []}, __metadata__={"chat_id": "x"}) == {"choices": []}
     assert f.stream("text") == "text"
@@ -630,6 +630,173 @@ def test_warns_once_when_builtin_compaction_is_active():
     events.clear()
     run(f, convo(2), "plain2", events=events)
     assert not events
+
+
+def _photo(text):
+    return {"role": "user", "content": [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}
+
+
+def _rounds(n, size, start=0):
+    out = []
+    for i in range(start, start + n):
+        cid = f"call{i}"
+        out.append({"role": "assistant", "content": "", "tool_calls": [{"id": cid, "function": {"name": "look", "arguments": "{}"}}]})
+        out.append({"role": "tool", "tool_call_id": cid, "name": "look", "content": f"result {i} " + "word " * (size // 5)})
+    return out
+
+
+def test_image_in_the_current_request_stays_during_tool_rounds():
+    f = new_filter(token_budget=100000)
+    base = run(f, [_photo("older picture"), {"role": "assistant", "content": "ok"}, {"role": "user", "content": "a"},
+                   {"role": "assistant", "content": "b"}, {"role": "user", "content": "c"}, {"role": "assistant", "content": "d"},
+                   _photo("read the serial, then look it up")], "photo")
+    first = call(f, "request", base, "photo")
+    assert [ct._image_count(m) for m in first] == [0, 0, 0, 0, 0, 0, 1]
+    for n in (1, 3, 8):
+        out = call(f, "request", base + _rounds(n, 200), "photo")
+        assert ct._image_count(out[6]) == 1, f"image lost after {n} tool rounds"
+        assert out[: len(first)] == first, "the prompt changed during a reply"
+    # Even when the work around it is cut away and only the pinned request is left.
+    small = new_filter(token_budget=6000, overhead_tokens=0)
+    out = call(small, "request", [_photo("read the serial")] + _rounds(20, 3000), "photo-pin")
+    assert len(out) < 41 and sum(ct._image_count(m) for m in out) == 1
+
+
+def test_additions_by_other_filters_do_not_hide_the_cut_point():
+    hint = "\n\n[Hint: these may fit this message: tools calc. Use them if they help.]"
+    plain = {"role": "user", "content": "what is 3 * 5678?"}
+    assert ct._key(plain) == ct._key({"role": "user", "content": plain["content"] + hint})
+    assert ct._key(plain) == ct._key({"role": "user", "content": plain["content"] + hint + "\n\n[Sent at 10:15 EET]"})
+    photo = _photo("what is this?")
+    ruled = {**photo, "content": photo["content"] + [{"type": "text", "text": "[Image rules: report only what is clearly visible.]"}]}
+    assert ct._key(photo) == ct._key(ruled)
+    asked = {"role": "user", "content": "/remember I use Debian"}
+    stored = {"role": "user", "content": "I use Debian\n\n[This was saved to global memory. Confirm in one short sentence.]"}
+    assert ct._key(asked) == ct._key(stored)
+    assert ct._key({"role": "user", "content": "see [Hint: my own note]"}) != ct._key({"role": "user", "content": "see"})
+
+    f = new_filter(token_budget=12000, overhead_tokens=0)
+    history, resets = [], 0
+    for turn in range(25):
+        history.append({"role": "user", "content": f"what is {turn} * 5678?"})
+        before = f._get_state("coach|big").get("dropped") or 0
+        base = run(f, history, "coach")
+        resets += (f._get_state("coach|big").get("dropped") or 0) < before
+        base = [{**m, "content": m["content"] + hint} if m["role"] == "user" and "[Hint:" not in m["content"] else m for m in base]
+        call(f, "request", base, "coach")
+        new = _rounds(1, 2000, turn)
+        call(f, "request", base + new, "coach")
+        history += new + [{"role": "assistant", "content": f"done {turn} " + "text " * 300}]
+    assert before > 0 and resets == 0, f"trim state was lost {resets} times"
+
+
+def test_message_too_long_to_fit_is_archived_and_cut_once():
+    calls.clear()
+    events = []
+    f = new_filter(token_budget=30000, overhead_tokens=0)
+    words = " ".join(f"item{i}" for i in range(18000))
+    paste = [{"role": "system", "content": "s"}, {"role": "user", "content": "Check this list: " + words}]
+    base = run(f, paste, "paste", events=events)
+    assert est(f, base) <= 30000 and any("too long" in e["data"]["description"] for e in events)
+    number = int(ct._SQUEEZED_RE.search(base[1]["content"]).group(1))
+    assert f._archives["paste"]["data"][str(number)]["text"] == paste[1]["content"]
+    prev = call(f, "request", base, "paste")
+    for n in range(1, 13):
+        out = call(f, "request", base + _rounds(n, 600), "paste")
+        assert out[: len(prev)] == prev, f"prompt cache broken in round {n}"
+        prev = out
+    assert not calls, "small tool rounds must not trigger summaries"
+    # The next turn starts from the full paste again and must give the same prompt.
+    assert run(f, paste + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}], "paste")[1] == base[1]
+
+
+def test_two_models_in_one_chat_do_not_share_a_cut_point():
+    def summaries(models):
+        calls.clear()
+        f = new_filter(token_budget=12000, overhead_tokens=0)
+        history = {m: [] for m in models}
+        for turn in range(20):
+            for m in models:
+                history[m].append({"role": "user", "content": f"question {turn}"})
+                run(f, history[m], "duo" + "".join(models), model=m)
+                history[m].append({"role": "assistant", "content": f"{m} answer {turn} " + "text " * 700})
+        return len(calls)
+
+    assert summaries(["big", "tiny"]) <= 2 * summaries(["big"]) + 1
+
+
+def test_side_by_side_usage_goes_to_the_right_model():
+    f = new_filter(overhead_tokens=0)
+    msgs = convo(5)
+    for model, mid in (("big", "m1"), ("tiny", "m2")):
+        body = {"model": model, "messages": [dict(m) for m in msgs]}
+        asyncio.run(f.inlet(body, __user__={"id": "u1"}, __metadata__={"chat_id": "sbs", "message_id": mid}, __request__=request()))
+    f.stream({"usage": {"prompt_tokens": 11000}}, __metadata__={"chat_id": "sbs", "message_id": "m1"})
+    assert f._get_state("sbs|big")["sample"]["actual"] == 11000
+    assert not f._get_state("sbs|tiny").get("sample")
+
+
+def test_state_from_before_3_2_is_still_used():
+    f = new_filter(token_budget=20000, overhead_tokens=0)
+    run(f, convo(20), "upgrade")
+    old = f._state_path("upgrade|big")
+    Path(old).rename(f._state_path("upgrade"))
+    g = new_filter(token_budget=20000, overhead_tokens=0)
+    assert g._get_state("upgrade|big").get("anchor")
+
+
+def test_summary_covers_everything_and_fits_the_model():
+    f = new_filter()
+    msgs = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"MSG{i:04d} " + "some words here " * 60} for i in range(1200)]
+    chunks, complete = f._chunks(msgs, 24000)
+    assert complete and len(chunks) <= ct.MAX_SUMMARY_CHUNKS
+    joined = "".join(chunks)
+    assert "MSG0000" in joined and "MSG1199" in joined
+    # A flood that cannot fit says so instead of dropping the start silently.
+    calls.clear()
+    few, complete = f._chunks(msgs * 8, 1000)
+    assert not complete and len(few) == ct.MAX_SUMMARY_CHUNKS
+
+    code = "x = {'a': [1, 2, 3], \"b\": f(0x1F, 42)};\n" * 80
+    for ctx in (16384, 32768):
+        calls.clear()
+        g = new_filter(overhead_tokens=0)
+        run(g, [m for i in range(60) for m in ({"role": "user", "content": f"{i} {code}"}, {"role": "assistant", "content": f"{i} ok {code}"})]
+            + [{"role": "user", "content": "go"}], f"code{ctx}", options={"num_ctx": ctx})
+        assert calls
+        for form in calls:
+            size = sum(ct._count_tokens(m["content"]) for m in form["messages"])
+            assert size + form["max_tokens"] <= ctx, (ctx, size)
+
+
+def test_temporary_chats_leave_nothing_on_disk():
+    before = set(Path(TMP).rglob("*.json"))
+    f = new_filter(token_budget=8000, overhead_tokens=0)
+    out = run(f, convo(20), "local:abc")
+    assert len(out) < 42
+    assert {p for p in Path(TMP).rglob("*.json") if p.name != "calibration.json"} <= before
+
+
+def test_requests_without_a_chat_id_do_not_mix_users():
+    f = new_filter(token_budget=8000, overhead_tokens=0)
+
+    def send(user, msgs):
+        body = {"model": "big", "messages": [dict(m) for m in msgs]}
+        return asyncio.run(f.inlet(body, __user__={"id": user}, __metadata__={}, __request__=request()))["messages"]
+
+    assert "<context_note>" in text_of(send("alice", convo(20)))
+    assert "<context_note>" not in text_of(send("bob", convo(1)[:2] + [convo(20)[39]]))
+
+
+def test_damaged_archive_is_kept_aside():
+    f = new_filter(token_budget=8000, overhead_tokens=0)
+    run(f, convo(20), "damaged")
+    path = Path(f._archive_path("damaged"))
+    path.write_text(path.read_text()[:-20])
+    g = new_filter(token_budget=8000, overhead_tokens=0)
+    run(g, convo(30)[:-1] + [{"role": "user", "content": "a different ending"}], "damaged")
+    assert list(path.parent.glob(path.name + ".corrupt-*")), "the damaged file must survive"
+    assert json.loads(path.read_text())
 
 
 if __name__ == "__main__":

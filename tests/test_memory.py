@@ -20,11 +20,11 @@ async def fake_completion(request, form, user=None, bypass_filter=False):
 
 
 async def folder_id_of(chat_id, user_id):
-    return {"chat-p": "f1", "chat-p2": "f1", "chat-q": "f2"}.get(chat_id)
+    return {"chat-p": "f1", "chat-p2": "f1", "chat-q": "f2", "chat-cpp": "f3", "chat-cs": "f4", "chat-ru": "f5"}.get(chat_id)
 
 
 async def folder_by_id(folder_id, user_id):
-    return types.SimpleNamespace(name={"f1": "Home Lab", "f2": "Thesis"}[folder_id])
+    return types.SimpleNamespace(name={"f1": "Home Lab", "f2": "Thesis", "f3": "C++", "f4": "C#", "f5": "Проект"}[folder_id])
 
 
 async def user_by_id(i):
@@ -232,6 +232,90 @@ def test_never_in_the_way():
         return pending.cancelled() or pending.done()
 
     assert asyncio.run(interrupted()) and not calls
+
+
+def quick_filter():
+    F = load("functions", "auto_memory").Filter()
+    F.valves.idle_seconds = 0
+    return F
+
+
+def test_projects_with_similar_or_foreign_names_stay_apart():
+    F, T = quick_filter(), load("tools", "memory")
+    user = "names"
+    for chat_id, fact in (("chat-cpp", "The parser is built with clang"), ("chat-cs", "The service targets dotnet ten"), ("chat-ru", "The report is due in March")):
+        (chat(F, chat_id, f"/remember {fact}", user))
+    for chat_id, own, others in (("chat-cpp", "clang", ("dotnet", "March")), ("chat-cs", "dotnet", ("clang", "March")), ("chat-ru", "March", ("clang", "dotnet")), ("chat-none", "", ("clang", "dotnet", "March"))):
+        system = str((chat(F, chat_id, "hello again", user))[0]["messages"][0]["content"])
+        assert own in system and not any(o in system for o in others), (chat_id, system)
+    auto = load("functions", "auto_memory")
+    for name in ("Home Lab", "C++", "C#", "Проект", "日本語", "x" * 80, "v1.2 (beta)"):
+        assert auto._slug(name) == T._slug(name) and auto._slug(name), name
+    assert auto._slug("Home Lab") == "home-lab" and auto._slug("v1.2 (beta)") == "v1-2-beta"
+
+
+def test_old_project_ids_are_migrated():
+    import json
+    F = quick_filter()
+    path = Path(F._store_path("old"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    items = [{"id": 1, "text": "Uses clang", "project": "c", "project_name": "C++", "updated": 1}, {"id": 2, "text": "Due in March", "project": "", "project_name": "Проект", "updated": 1},
+             {"id": 3, "text": "Runs Debian", "project": "", "project_name": "", "updated": 1}, {"id": 4, "text": "Rack in cellar", "project": "home-lab", "project_name": "Home Lab", "updated": 1}]
+    path.write_text(json.dumps({"seq": 4, "items": items}))
+    slugs = [m["project"] for m in F._load("old")["items"]]
+    assert slugs[0] not in ("", "c") and slugs[1] and slugs[2:] == ["", "home-lab"], slugs
+
+
+def test_unreadable_store_is_never_overwritten():
+    import os
+    F, T = quick_filter(), load("tools", "memory").Tools()
+    for n, save in enumerate((lambda u: asyncio.run(T.remember("One brand new fact here", __user__={"id": u})), lambda u: (chat(F, f"broken-{u}", "/remember One brand new fact here", u)))):
+        user = f"broken{n}"
+        path = Path(F._store_path(user))
+        path.write_text('{"seq": 5, "items": [ oops')
+        save(user)
+        kept = list(path.parent.glob(path.name + ".corrupt-*"))
+        assert len(kept) == 1 and "oops" in kept[0].read_text()
+        assert len(F._load(user)["items"]) == 1
+    if os.geteuid() != 0:
+        path = Path(F._store_path("locked"))
+        path.write_text('{"seq": 1, "items": [{"id": 1, "text": "Old fact", "updated": 1}]}')
+        path.chmod(0)
+        try:
+            assert "nothing was saved" in asyncio.run(T.remember("One brand new fact here", __user__={"id": "locked"}))
+            seen = (chat(F, "locked-chat", "/remember One brand new fact here", "locked"))[0]
+            assert "not saved" in seen["messages"][-1]["content"]
+        finally:
+            path.chmod(0o600)
+        assert F._load("locked")["items"][0]["text"] == "Old fact"
+
+
+def test_remember_details():
+    F, T = quick_filter(), load("tools", "memory").Tools()
+    seen = (chat(F, "long", "/remember " + "word " * 300, "details"))[0]
+    assert "only its first 600 characters" in seen["messages"][-1]["content"]
+    # Confirming an automatic memory by hand protects it and refreshes its date.
+    F._add("details", [("GLOBAL", None, "The user prefers metric units")], ("", ""), "auto")
+    before = F._load("details")["items"][-1]
+    F._add("details", [("GLOBAL", None, "The user prefers metric units.")], ("", ""), "user")
+    after = F._load("details")["items"][-1]
+    assert after["source"] == "user" and after["updated"] > before["updated"]
+    assert F._parse("**GLOBAL:** Uses fish shell", False, 5) == [("GLOBAL", None, "Uses fish shell")]
+    for text, secret in (("My wifi password for home is hunter2", True), ("The api key: abc123", True), ("The token issue in parser is fixed", False), ("The password manager runs on atlas", False)):
+        saved = F._add("details", [("GLOBAL", None, text)], ("", ""), "user")
+        assert bool(saved) != secret, text
+        assert asyncio.run(T.remember(text, __user__={"id": "details2"})).startswith("Error") == secret, text
+    number = F._load("details")["items"][-1]["id"]
+    assert "Forgot" in asyncio.run(T.forget(f"#{number}", __user__={"id": "details"}))
+    assert asyncio.run(T.forget("the last one", __user__={"id": "details"})).startswith("Error")
+
+
+def test_temporary_chats_leave_no_file():
+    F = quick_filter()
+    (chat(F, "local:tmp1", "/remember The user likes quiet fans", "temp"))
+    seen = (chat(F, "local:tmp1", "hello", "temp"))[0]
+    assert "quiet fans" in str(seen["messages"][0]["content"])
+    assert not list(Path(F._chat_path("x")).parent.glob("local*"))
 
 
 if __name__ == "__main__":

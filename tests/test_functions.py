@@ -129,6 +129,13 @@ def test_cache_watch():
     out = turn([sys_, a1, u2, a2, u3])
     assert "1 earlier message(s) were removed" in out[0], out
 
+    # A trim during the tool rounds of a long reply is what the next message is compared with.
+    turn([sys_, u1, a1, u2], chat="rounds")
+    trimmed = [sys_, {"role": "user", "content": "q1 shortened"}, a1, u2]
+    body = {"model": "m", "messages": trimmed + [a2]}
+    assert run(F.request(body, __metadata__={"chat_id": "rounds"})) is body
+    assert turn(trimmed + [a2, u3], chat="rounds") == []
+
     turn([sys_, u1, a1, u2, a2, u3], chat="edit")
     out = turn([sys_, {"role": "user", "content": "q1 edited " + big}, a1, u2, a2, u3], chat="edit")
     assert "message 2 (user) is different" in out[0], out

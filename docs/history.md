@@ -201,3 +201,20 @@ What was built:
 - **Presets fixed:** the security and web presets said Think: On, which overrides the Quick Answer switch; now Default. `vision.md` said sampling values on a model win over the filter; the Open WebUI 0.14.0 source shows the filter wins, and only Think is overridden.
 - **Repository checker:** ignores `__pycache__`, so the documented test command works on a clean checkout. It now also flags comments, line breaks and any enclosing quote inside f-string expressions; compared with a real Python 3.11 on ten samples, all agreeing.
 - **Verified:** unit only. The installed copies of the changed skills and knowledge files were not updated.
+
+## 2026-12-25: Project audit, part 2: context and memory
+
+Each defect was reproduced with a stub first and now has a regression test. Not deployed; no real model was involved.
+
+- **Context Trim 3.2.0:**
+  - The image in the current request disappeared after one or two tool rounds, because tool messages counted toward `keep_images_in_last`. It now stays for the whole reply.
+  - Hints from Tool Coach made the filter lose its cut point and summary, because the anchor message looked different on the next turn. In nine simulated 30-turn chats: 6 resets before, 0 after, and summary calls went from 34 to 15.
+  - A message too long to fit was cut without an archive copy, and just far enough that every later tool round needed another summary (12 rounds, 12 summaries). It is now archived, cut to 70 % of the budget and remembered (12 rounds, 0 summaries, no cache breaks).
+  - Two models in one chat overwrote each other's state: 138 summary calls in 40 turns before, 16 after. State from earlier versions is picked up.
+  - With very long histories the oldest part was left out of the summary without a word. Messages are now clipped harder until everything fits, and the note says so when that is impossible.
+  - Summary requests are sized for the summary model's context. Code-heavy history used to give prompts of about 41,000 tokens at a context of 32,768.
+  - Requests without a chat id could share state between users. A damaged archive was overwritten. Temporary chats were written to disk.
+- **Auto Memory and Memory 1.2.0:** folders such as "C++" and "C#" shared one memory, and folders with non-Latin names had none and leaked into every chat; existing entries are migrated when read. An unreadable store is never overwritten. `/remember` says when it had to shorten a text. Repeating a known fact refreshes it. The check for secrets catches "my password for home is" and no longer trips over "the token issue".
+- **Cache Watch 1.1.0** also watches tool rounds, so a trim inside a long reply is no longer reported as a miss on the next message.
+- **Chat History 1.1.1** accepts `#12` and answers bad numbers with an error text.
+- **Known and left alone:** archives and trim state of deleted chats are never cleaned up.

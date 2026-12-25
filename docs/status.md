@@ -12,11 +12,11 @@ Verification levels:
 
 | Extension | Version | Verified | Notes |
 |---|---|---|---|
-| Context Trim | 3.1.0 | unit, catalog replay | Installed. Server-side replay passed. Needs the built-in compaction off and the Chat History tool attached. Long real chats after 3.0 have not been reviewed. |
-| Auto Memory | 1.1.0 | unit, server harness | Per-folder memory needs chats in folders. |
+| Context Trim | 3.2.0 | unit, simulations | 3.1.0 is installed; 3.2.0 is not deployed yet. Server-side replay passed. Needs the built-in compaction off and the Chat History tool attached. Long real chats after 3.0 have not been reviewed. |
+| Auto Memory | 1.2.0 | unit | 1.1.0 is installed. Per-folder memory needs chats in folders. |
 | Tool Coach | 1.2.0 | unit, Qwen4 prompt harness | Installed. Only hints at tools that are enabled for the chat. |
 | Steady Vision | 1.2.0 | unit, live reproduction on qwen3.6-vision | Gemma and multi-image chats untested. |
-| Cache Watch | 1.0.0 | unit | Installed globally. `read_tokens_per_second` should match the model (about 2000 for qwen3.6, 1800 for Qwen4). |
+| Cache Watch | 1.1.0 | unit | 1.0.0 is installed globally. `read_tokens_per_second` should match the model (about 2000 for qwen3.6, 1800 for Qwen4). |
 | Quick Answer | 1.0.0 | unit | Installed globally. |
 | Date Context | 1.0.0 | unit | |
 | Output Cleanup | 1.0.0 | unit | |
@@ -31,8 +31,8 @@ Verification levels:
 | Calculator & Time | 1.0.0 | unit | Attached to the chat models. |
 | Web Inspector | 1.0.0 | unit (local test server) | Attached. |
 | Web Reader | 1.0.0 | unit, live fetch | Attached. |
-| Chat History | 1.1.0 | unit | Installed. Exact phrase ranking and snippet selection tested. Reads the archive that Context Trim writes. |
-| Memory | 1.1.0 | unit, server harness | Attached. |
+| Chat History | 1.1.1 | unit | 1.1.0 is installed. Exact phrase ranking and snippet selection tested. Reads the archive that Context Trim writes. |
+| Memory | 1.2.0 | unit | 1.1.0 is installed and attached. |
 | Text Utilities | 1.0.0 | unit | Attached. |
 | Security Tools | 1.0.0 | unit, live CVE lookup | Attached. |
 | Notes | 1.0.0 | unit | Not attached by default. |

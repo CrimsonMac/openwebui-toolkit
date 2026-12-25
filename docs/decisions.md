@@ -64,3 +64,10 @@ Rules the code and setup depend on, with the reason for each. Change one only on
 31. **Rank facts when building the memory block.** Keep it stable on additions for prompt caching. Rebuild when an included fact changes or disappears, or the chat moves folders. A cached preference must not survive its deletion in the next injected block.
 32. **Similar wording alone cannot replace a fact.** Numbers and negations can reverse meaning. Automatic replacements require a visible ID and matching prior text. On systems with flock, both writers lock the same per-user store during read, modify and save.
 33. **Report observable progress.** Show active tools, elapsed time, completions, errors and queued messages. Distinguish hook pickup from task completion. Corrections can interrupt a retry wait. An already running command can still finish.
+
+## Data safety and state
+
+34. **A file that cannot be read is never replaced.** Memory and archive files that are damaged are renamed to `.corrupt-<time>`, and a file that cannot be opened is left alone and the write refused. Treating "unreadable" as "empty" once meant that the next save erased everything.
+35. **Temporary chats leave nothing on disk:** no trim state, no archive, no memory state. The cost is that removed messages cannot be looked up.
+36. **A message is recognised without what other filters add to it.** Trim state is anchored on message content, and hints, time stamps and image rules are added after Context Trim has run. A new filter that writes into user messages must be added to `_ADDED_RE` in `context_trim.py`, or every trim is forgotten on the next turn.
+37. **Trim state belongs to a chat and a model.** Models answering side by side see different histories.

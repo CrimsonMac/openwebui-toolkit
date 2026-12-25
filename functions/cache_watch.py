@@ -1,7 +1,7 @@
 """
 title: Cache Watch
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 required_open_webui_version: 0.5.0
 description: Warns when something changed early in the conversation and forces the backend to re-read it instead of reusing its prompt cache - the usual reason a reply suddenly takes minutes to start. Says what changed and roughly how long the re-read will take.
 """
@@ -66,6 +66,14 @@ class Filter:
             out.append((m.get("role"), digest, tokens))
         return out
 
+    def _store(self, key: str, msgs: list) -> list:
+        now = self._signature(msgs)
+        self._seen[key] = now
+        self._seen.move_to_end(key)
+        while len(self._seen) > MAX_CHATS:
+            self._seen.popitem(last=False)
+        return now
+
     @staticmethod
     def _reason(prev: list, now: list, i: int) -> str:
         role = now[i][0] if i < len(now) else prev[i][0]
@@ -96,12 +104,8 @@ class Filter:
             if not chat_id or not isinstance(msgs, list) or meta.get("task"):
                 return body
             key = f"{chat_id}|{body.get('model')}"
-            now = self._signature(msgs)
             prev = self._seen.get(key)
-            self._seen[key] = now
-            self._seen.move_to_end(key)
-            while len(self._seen) > MAX_CHATS:
-                self._seen.popitem(last=False)
+            now = self._store(key, msgs)
             if not prev or not __event_emitter__:
                 return body
 
@@ -128,5 +132,19 @@ class Filter:
             await __event_emitter__({"type": "status", "data": {"description": text + ".", "done": True}})
         except Exception:
             # Diagnostics only; never get in the way of the request.
+            logging.getLogger("cache_watch").debug("check skipped", exc_info=True)
+        return body
+
+    async def request(self, body: dict, __metadata__: Optional[dict] = None) -> dict:
+        """Tool rounds only call this hook. Remember what was sent last, so a trim made during
+        a long reply is not reported as a cache miss on the next message."""
+        if _is_pc_agent(body):
+            return body
+        try:
+            meta = __metadata__ or {}
+            msgs = body.get("messages")
+            if meta.get("chat_id") and isinstance(msgs, list) and not meta.get("task"):
+                self._store(f"{meta['chat_id']}|{body.get('model')}", msgs)
+        except Exception:
             logging.getLogger("cache_watch").debug("check skipped", exc_info=True)
         return body

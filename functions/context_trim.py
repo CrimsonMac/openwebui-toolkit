@@ -1,7 +1,7 @@
 """
 title: Context Trim
 author: Crimson
-version: 3.1.0
+version: 3.2.0
 required_open_webui_version: 0.5.0
 description: Keeps long agentic chats inside the context window without losing the thread. Works on every tool round, not only on the first request of a turn. Old tool results are shortened first, then the oldest work is folded into a rolling summary while the current request stays pinned. Everything removed stays readable through the Chat History tool, and token estimates are corrected from the real counts the backend reports.
 """
@@ -72,6 +72,18 @@ PRUNED = (
     "\n[... part of this tool result was removed to save context. Full text: "
     "read_chat_message(number={k}) if you have the chat history tool, or call the tool again ...]\n"
 )
+# The same for a message from the user or the model that is too long to fit even on its own.
+SQUEEZED = (
+    "\n[... part of this message was removed because it does not fit in the context window. Full text: "
+    "read_chat_message(number={k}) if you have the chat history tool ...]\n"
+)
+_SQUEEZED_RE = re.compile(r"\n\[\.\.\. part of this message was removed because it does not fit in the context window\. Full text: read_chat_message\(number=(\d+)\)[^\]]*\]\n")
+# What this toolkit's other filters add to a user message. They run after this filter on the first
+# request of a reply, so the same message is seen with and without these additions.
+_ADDED_RE = re.compile(
+    r"\s*\[(?:Hint: these may fit this message:|Sent at \d\d:\d\d|Image rules: report only|This was (?:saved to|not saved|already in)).*\Z", re.DOTALL
+)
+_REMEMBER_RE = re.compile(r"\A\s*(?:/remember\b|remember\s*:)\s*", re.IGNORECASE)
 _PRUNED_RE = re.compile(r"\n\[\.\.\. part of this tool result was removed to save context\. Full text: read_chat_message\(number=(\d+)\)[^\]]*\]\n")
 
 
@@ -219,6 +231,8 @@ def _key(m: dict) -> str:
     recognised both in the full history and in an already trimmed copy of it.
     """
     text = _text(m.get("content")).replace(IMAGE_PLACEHOLDER, "").strip()
+    if m.get("role") == "user":
+        text = _REMEMBER_RE.sub("", _ADDED_RE.sub("", text)).strip()
     calls = ",".join(str((c or {}).get("id") or "") for c in m.get("tool_calls") or [] if isinstance(c, dict))
     raw = f"{m.get('role')}|{m.get('tool_call_id') or ''}|{calls}|{text[:300]}"
     return hashlib.blake2b(raw.encode("utf-8", "ignore"), digest_size=10).hexdigest()
@@ -295,6 +309,16 @@ def _ollama_context(urls: list, names: list, timeout: float = 3.0) -> int:
     return 0
 
 
+def _reply_id(chat_id: str, meta: dict) -> str:
+    """One reply. Models answering side by side share the chat id but not the message id."""
+    return f"{chat_id}|{meta.get('message_id') or ''}"
+
+
+def _on_disk(chat_id: str) -> bool:
+    """Temporary chats leave no trace, and a request without a chat id has no chat to come back to."""
+    return not chat_id.startswith(("anon:", "local:"))
+
+
 def _is_pc_agent(body) -> bool:
     """PC Agent hands only the newest message to an agent on the computer; chat filters have nothing to do there."""
     return str((body or {}).get("model") or "").startswith("pc_agent.")
@@ -331,7 +355,7 @@ class Filter:
             description="When messages are removed, remove enough to get down to this fraction of the budget. Lower = fewer trims and longer-lived prompt cache, but less history kept word for word.",
         )
         keep_images_in_last: int = Field(
-            4, description="Keep images only in the last N messages."
+            4, description="Keep images only in the last N messages, counted back from your newest message. Images in the newest message always stay."
         )
         image_tokens: int = Field(1000, description="Estimated cost of one kept image.")
         summarize: bool = Field(
@@ -446,7 +470,12 @@ class Filter:
             return min(max(seen, 0.0), 60000.0)
         return float(max(self.valves.overhead_tokens, 0))
 
-    def _record_usage(self, chat_id: str, usage: Any) -> None:
+    @staticmethod
+    def _state_id(chat_id: str, model_id: str) -> str:
+        """Two models answering side by side in one chat each have their own cut point and summary."""
+        return f"{chat_id}|{model_id}"
+
+    def _record_usage(self, reply_id: str, usage: Any) -> None:
         """Compare the estimate of the request just sent with what the backend counted."""
         if not self.valves.auto_calibrate or not isinstance(usage, dict):
             return
@@ -455,16 +484,17 @@ class Filter:
             actual = int(actual or 0)
         except (TypeError, ValueError):
             return
-        pending = self._pending.pop(chat_id, None)
+        pending = self._pending.pop(reply_id, None)
         if not pending or actual <= 0:
             return
-        model_id, raw, has_images, ctx = pending
+        chat_id, model_id, raw, has_images, ctx = pending
+        state_id = self._state_id(chat_id, model_id)
         # A prompt at the context limit was cut by the backend, and image costs are a guess.
         if has_images or raw < 500 or (ctx and actual >= ctx * 0.97):
             return
         if not 0.4 <= actual / raw <= 6.0 and raw > 4000:
             return
-        st = self._get_state(chat_id)
+        st = self._get_state(state_id)
         prev = st.get("sample")
         if isinstance(prev, dict) and prev.get("model") == model_id:
             d_raw = raw - float(prev.get("raw") or 0)
@@ -477,7 +507,7 @@ class Filter:
                     factors[model_id] = k if old is None else old * 0.7 + k * 0.3
                     self._save_factors()
         st = {**st, "sample": {"model": model_id, "raw": round(raw, 1), "actual": actual}}
-        self._put_state(chat_id, st)
+        self._put_state(state_id, st)
 
     def _save_factors(self) -> None:
         if not self.valves.persist_state:
@@ -559,24 +589,38 @@ class Filter:
             self._archives.move_to_end(chat_id)
             return self._archives[chat_id]
         data: dict = {}
+        readable = True
         if self._archive_on(chat_id):
             try:
                 with open(self._archive_path(chat_id), encoding="utf-8") as f:
                     loaded = json.load(f)
                 if isinstance(loaded, dict):
                     data = loaded
-            except (OSError, ValueError):
-                data = {}
+            except FileNotFoundError:
+                pass
+            except ValueError:
+                # Never overwrite an archive that cannot be read: set it aside and start a new one.
+                path = self._archive_path(chat_id)
+                log.warning("context_trim: %s is damaged, keeping it as a .corrupt file", path)
+                try:
+                    os.replace(path, f"{path}.corrupt-{int(time.time())}")
+                except OSError:
+                    readable = False
+            except OSError as e:
+                log.warning("context_trim: could not read the archive, it will not be changed: %s", e)
+                readable = False
         index = {}
         for number, entry in data.items():
             if isinstance(entry, dict) and entry.get("h"):
                 index[entry["h"]] = int(number)
-        arc = {"data": data, "index": index, "dirty": False}
+        arc = {"data": data, "index": index, "dirty": False, "readable": readable}
+        if not readable:
+            return arc  # not remembered, so the next request tries to read it again
         self._remember(self._archives, chat_id, arc)
         return arc
 
     def _archive_on(self, chat_id: str) -> bool:
-        return bool(self.valves.archive and self.valves.persist_state and not chat_id.startswith("anon:"))
+        return bool(self.valves.archive and self.valves.persist_state and _on_disk(chat_id))
 
     def _archive_add(self, chat_id: str, m: dict) -> int:
         """Store the full text of a message and return the number it can be read back with.
@@ -628,25 +672,44 @@ class Filter:
         """
         text = _text(m.get("content"))
         keep = max(keep, 200)
-        mark = _PRUNED_RE.search(text)
+        if catalog and len(text) > keep + 300 and not _PRUNED_RE.search(text):
+            index = _skill_index(text, keep)
+            split = index.find("\n", len(index) * 7 // 10) if index else -1
+            if split > 0:
+                # The normal archive marker also prevents re-indexing on the next round.
+                number = self._archive_add(chat_id, m)
+                return {**m, "content": index[:split] + PRUNED.format(k=number) + index[split:]}
+        short = self._cut_middle(chat_id, m, text, keep, 300, PRUNED, _PRUNED_RE)
+        return m if short is None else {**m, "content": short}
+
+    def _cut_middle(self, chat_id: str, m: dict, text: str, keep: int, slack: int, note: str, note_re: Any) -> Optional[str]:
+        """The start and end of a text around a note with its archive number, or None if it is short enough."""
+        mark = note_re.search(text)
         if mark:
             head, tail, number = text[: mark.start()], text[mark.end():], int(mark.group(1))
-            if len(head) + len(tail) <= keep + 300:
-                return m
+            if len(head) + len(tail) <= keep + slack:
+                return None
         else:
-            if len(text) <= keep + 300:
-                return m
+            if len(text) <= keep + slack:
+                return None
             number = self._archive_add(chat_id, m)
-            index = _skill_index(text, keep) if catalog else ""
-            if index:
-                # The normal archive marker also prevents re-indexing on the next round.
-                split = index.find("\n", len(index) * 7 // 10)
-                if split > 0:
-                    return {**m, "content": index[:split] + PRUNED.format(k=number) + index[split:]}
             head = tail = text
         h = int(keep * 0.7)
-        t = keep - h
-        return {**m, "content": f"{head[:h]}{PRUNED.format(k=number)}{tail[len(tail) - t:]}"}
+        return f"{head[:h]}{note.format(k=number)}{tail[len(tail) - (keep - h):]}"
+
+    def _squeeze(self, chat_id: str, m: dict, keep: int) -> dict:
+        """Any message with the middle of its text removed. Like _shorten, repeatable with the same result."""
+        if m.get("role") == "tool":
+            return self._shorten(chat_id, m, keep)
+        content = m.get("content")
+        # The slack leaves room for what other filters append to a message that is already cut.
+        short = self._cut_middle(chat_id, m, _text(content), keep, 1000, SQUEEZED, _SQUEEZED_RE)
+        if short is None:
+            return m
+        if isinstance(content, list):
+            others = [p for p in content if not (isinstance(p, dict) and p.get("type") == "text")]
+            return {**m, "content": others + [{"type": "text", "text": short}]}
+        return {**m, "content": short}
 
     # -------------------------------------------------------------------- state
 
@@ -654,30 +717,37 @@ class Filter:
         name = hashlib.sha1(chat_id.encode("utf-8", "ignore")).hexdigest()
         return os.path.join(_state_dir(), f"{name}.json")
 
-    def _get_state(self, chat_id: str) -> dict:
-        if chat_id in self._state:
-            self._state.move_to_end(chat_id)
-            return self._state[chat_id]
+    def _get_state(self, state_id: str) -> dict:
+        if state_id in self._state:
+            self._state.move_to_end(state_id)
+            return self._state[state_id]
         st: dict = {}
-        if self.valves.persist_state:
-            try:
-                with open(self._state_path(chat_id), encoding="utf-8") as f:
-                    st = json.load(f)
-            except (OSError, ValueError):
-                st = {}
+        chat_id, _, model_id = state_id.partition("|")
+        if self.valves.persist_state and _on_disk(chat_id):
+            for name in (state_id, chat_id):
+                try:
+                    with open(self._state_path(name), encoding="utf-8") as f:
+                        st = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                if name == chat_id and isinstance(st, dict):
+                    # Written before 3.2, when all models of a chat shared one state.
+                    if (st.get("sample") or {}).get("model") not in (None, model_id):
+                        st = {}
+                break
         if not isinstance(st, dict) or (st.get("cut") and not st.get("anchor")):
             # Unknown or pre-3.0 state (position based): start over rather than misread it.
             st = {}
-        self._remember(self._state, chat_id, st)
+        self._remember(self._state, state_id, st)
         return st
 
-    def _put_state(self, chat_id: str, st: dict) -> None:
-        self._remember(self._state, chat_id, st)
-        if not self.valves.persist_state:
+    def _put_state(self, state_id: str, st: dict) -> None:
+        self._remember(self._state, state_id, st)
+        if not self.valves.persist_state or not _on_disk(state_id):
             return
         try:
             os.makedirs(_state_dir(), exist_ok=True)
-            path = self._state_path(chat_id)
+            path = self._state_path(state_id)
             with open(path + ".tmp", "w", encoding="utf-8") as f:
                 json.dump(st, f, ensure_ascii=False)
             os.replace(path + ".tmp", path)
@@ -711,16 +781,20 @@ class Filter:
             log.debug("context_trim: could not look up the summary model: %s", e)
         return chat_model
 
-    def _chunks(self, msgs: list) -> list:
-        """Render removed messages as transcript chunks sized for the summary model."""
-        chunk_chars = int(self.valves.summary_chunk_tokens * 3)
-        per_msg = max(chunk_chars // 6, 400)
+    def _chunks(self, msgs: list, chunk_tokens: float) -> tuple:
+        """Render removed messages as transcript chunks sized for the summary model.
+
+        Returns (chunks, complete). complete is False when even hard clipping could not fit everything.
+        """
+        chunk_tokens = max(float(chunk_tokens), 1000.0)
+        per_msg = max(int(chunk_tokens / 2), 400)  # characters
         chunks: list = []
-        for _ in range(2):
-            chunks, cur, size = [], [], 0
+        for _ in range(8):
+            chunks, cur, size = [], [], 0.0
             for m in msgs:
                 t = _NOISE.sub("", _text(m.get("content"))).strip()
                 role = str(m.get("role", "user")).upper()
+                limit = per_msg
                 if m.get("role") == "tool":
                     # What a tool returned is part of what was done; an excerpt is enough.
                     role = f"TOOL RESULT ({m.get('name') or 'tool'})"
@@ -728,27 +802,45 @@ class Filter:
                         t = "[skill catalog]"
                     else:
                         t = _PRUNED_RE.sub(r" [archive #\1] ", t)
-                    t = _middle_cut(t, min(per_msg, 2000))
+                    limit = min(per_msg, 2000)
+                else:
+                    t = _SQUEEZED_RE.sub(r" [archive #\1] ", t)
+                t = _middle_cut(t, limit)
                 for call in m.get("tool_calls") or []:
                     fn = (call or {}).get("function") or {}
                     args = fn.get("arguments")
                     args = args if isinstance(args, str) else json.dumps(args, default=str)
-                    t = f"{t}\n[called tool {fn.get('name', '?')} with {_middle_cut(args or '', 400)}]".strip()
+                    t = f"{t}\n[called tool {fn.get('name', '?')} with {_middle_cut(args or '', min(per_msg, 400))}]".strip()
                 if not t:
                     continue
-                line = f"{role}: {_middle_cut(t, per_msg)}"
-                if cur and size + len(line) > chunk_chars:
+                line = f"{role}: {t}"
+                cost = _count_tokens(line) + 2
+                if cur and size + cost > chunk_tokens:
                     chunks.append("\n\n".join(cur))
-                    cur, size = [], 0
+                    cur, size = [], 0.0
                 cur.append(line)
-                size += len(line)
+                size += cost
             if cur:
                 chunks.append("\n\n".join(cur))
-            if len(chunks) <= MAX_SUMMARY_CHUNKS:
+            if len(chunks) <= MAX_SUMMARY_CHUNKS or per_msg <= 60:
                 break
             # Too much to summarize in a sane number of calls: clip messages harder.
-            per_msg = max(per_msg * MAX_SUMMARY_CHUNKS // len(chunks), 200)
-        return chunks[-MAX_SUMMARY_CHUNKS:]
+            per_msg = max(min(per_msg * MAX_SUMMARY_CHUNKS // len(chunks), per_msg * 2 // 3), 60)
+        return chunks[-MAX_SUMMARY_CHUNKS:], len(chunks) <= MAX_SUMMARY_CHUNKS
+
+    def _chunk_tokens(self, request: Any, model: str, chat_model: str, ctx: int, cap: int) -> float:
+        """How much history fits in one summary call, next to the instructions, the old note and the answer."""
+        size = float(self.valves.summary_chunk_tokens)
+        if model != chat_model:
+            try:
+                is_ollama = (request.app.state.MODELS.get(model) or {}).get("owned_by") == "ollama"
+            except Exception:
+                is_ollama = False
+            ctx = self.valves.summary_num_ctx if is_ollama else 0
+        if ctx > 0:
+            # cap * 3 is what _complete reserves for the answer.
+            size = min(size, (ctx - cap * 4.5 - 2500) / 1.25)
+        return max(size, 1000.0)
 
     async def _complete(
         self,
@@ -801,7 +893,9 @@ class Filter:
         chat_options: Optional[dict] = None,
         cap: int = 1200,
         current_request: str = "",
-    ) -> str:
+        ctx: int = 0,
+    ) -> tuple:
+        """Returns (summary, complete). complete is False when part of the history did not fit in the calls."""
         from open_webui.models.users import Users
 
         user = Users.get_user_by_id((user_info or {}).get("id"))
@@ -813,7 +907,8 @@ class Filter:
         instructions = SUMMARY_INSTRUCTIONS.format(words=int(cap * 0.6))
         task = _middle_cut(_NOISE.sub("", current_request).strip(), 3000)
         summary = previous
-        for chunk in self._chunks(dropped):
+        chunks, complete = self._chunks(dropped, self._chunk_tokens(request, model, chat_model, ctx, cap))
+        for chunk in chunks:
             prompt = (
                 f"<existing_note>\n{summary or '(empty)'}\n</existing_note>\n\n"
                 f"<current_request>\n{task or '(none)'}\n</current_request>\n\n"
@@ -837,32 +932,9 @@ class Filter:
             if not out:
                 raise RuntimeError("summary model returned nothing")
             summary = out
-        return _middle_cut(summary, int(cap * 4))
+        return _middle_cut(summary, int(cap * 4)), complete
 
     # ----------------------------------------------------------------- trimming
-
-    def _squeeze(self, kept: list, costs: list, excess: float, k: float) -> None:
-        """Last resort: what must be kept is still over budget, so cut the middle out of its biggest messages."""
-        for i in sorted(range(len(kept)), key=lambda j: costs[j], reverse=True):
-            if excess <= 0:
-                return
-            m = kept[i]
-            text = _text(m.get("content"))
-            if len(text) < 2000:
-                continue
-            bpt = len(text) / max(_count_tokens(text), 1.0)
-            remove_chars = min(int(excess / k * bpt) + 200, len(text) - 1000)
-            new_text = _middle_cut(text, len(text) - remove_chars)
-            content = m.get("content")
-            if isinstance(content, list):
-                others = [
-                    p for p in content if not (isinstance(p, dict) and p.get("type") == "text")
-                ]
-                new_content: Any = others + [{"type": "text", "text": new_text}]
-            else:
-                new_content = new_text
-            kept[i] = {**m, "content": new_content}
-            excess -= (len(text) - len(new_text)) / bpt * k
 
     @staticmethod
     def _note(dropped: int, summary: str) -> str:
@@ -978,7 +1050,8 @@ class Filter:
             return msgs
 
         model_id = str(body.get("model") or "")
-        chat_id = str(meta.get("chat_id") or "") or "anon:" + _key(conv[0])
+        chat_id = str(meta.get("chat_id") or "") or f"anon:{(user_info or {}).get('id') or ''}:{_key(conv[0])}"
+        state_id = self._state_id(chat_id, model_id)
         k = self._k(model_id)
 
         # Open WebUI's built-in compaction runs before filters, with its own threshold
@@ -998,7 +1071,7 @@ class Filter:
         # and moving the note would change the start of the prompt and cost the prompt cache.
         placed = system
         system, old_note = self._take_note(system)
-        st = self._get_state(chat_id)
+        st = self._get_state(state_id)
         keys = [_key(m) for m in conv]
 
         # Where the kept part starts. Found by content, so it works on the full history
@@ -1012,7 +1085,7 @@ class Filter:
                 if not old_note:
                     # The message the cut was made at is gone: the history was edited or branched.
                     st = {"sample": st.get("sample")} if st.get("sample") else {}
-                    self._put_state(chat_id, st)
+                    self._put_state(state_id, st)
         elif old_note:
             # Trimmed earlier but the stored state is gone (restart without persistence):
             # keep what the note said rather than lose it.
@@ -1028,10 +1101,21 @@ class Filter:
 
         work = list(conv)
 
-        # Old images out.
-        for i in range(cut, len(conv) - max(v.keep_images_in_last, 0)):
-            if _image_count(conv[i]):
+        # Old images out. The request being worked on keeps its images however many tool rounds
+        # it takes, and older messages are counted from it, so nothing changes during a reply.
+        newest = max((i for i, m in enumerate(conv) if m.get("role") == "user"), default=-1)
+        keep_images = max(v.keep_images_in_last, 0)
+        for i in range(cut, len(conv)):
+            if i == newest or not _image_count(conv[i]):
+                continue
+            if i < (newest + 1 if i < newest else len(conv)) - keep_images:
                 work[i] = _without_images(conv[i])
+
+        # Messages that did not fit on their own stay cut to the size chosen then.
+        squeezed = dict(st.get("squeezed") or {})
+        for i, key in enumerate(keys):
+            if key in squeezed:
+                work[i] = self._squeeze(chat_id, work[i], int(squeezed[key]))
 
         # One oversized tool result is cut the moment it shows up, and the same way on every
         # later request, so it never costs the prompt cache.
@@ -1123,7 +1207,7 @@ class Filter:
                                 shortened += 1
                     prune = limit
                     st = {**st, "prune": keys[limit]}
-                    self._put_state(chat_id, st)
+                    self._put_state(state_id, st)
                     if shortened:
                         measure()
                         after = total(cut, dropped_total, note_raw(dropped_total, summary))
@@ -1158,19 +1242,20 @@ class Filter:
                 gone = work[cut:new_cut]
                 references = []
                 for m in gone:
-                    mark = _PRUNED_RE.search(_text(m.get("content"))) if m.get("role") == "tool" else None
+                    mark = (_PRUNED_RE if m.get("role") == "tool" else _SQUEEZED_RE).search(_text(m.get("content")))
                     number = int(mark.group(1)) if mark else self._archive_add(chat_id, m)
                     if number and self._archive_on(chat_id):
                         role = m.get("role")
                         if role in ("user", "assistant", "tool"):
                             references.append(f"{role} #{number}")
                 failed = False
+                gap = ""
                 if v.summarize and request is not None:
                     await self._status(emit, f"Condensing {len(gone)} older messages…", done=False)
                     try:
                         options = body.get("options") if isinstance(body.get("options"), dict) else None
                         users = [m for m in conv if m.get("role") == "user"]
-                        summary = await self._summarize(
+                        summary, complete = await self._summarize(
                             request,
                             user_info,
                             model_id,
@@ -1179,7 +1264,10 @@ class Filter:
                             options,
                             cap,
                             _text(users[-1].get("content")) if users else "",
+                            ctx,
                         )
+                        if not complete:
+                            gap = "Summary incomplete: the oldest removed messages did not fit in it. Search the chat archive for them."
                     except Exception as e:
                         failed = True
                         log.warning("context_trim: summary failed: %s", e)
@@ -1188,6 +1276,7 @@ class Filter:
                         gap = "Summary incomplete. Check missing work before repeating it."
                         if references:
                             gap += " Recent messages (read_chat_message): " + ", ".join(references[-8:])
+                    if gap:
                         room = max(0, cap * 4 - len(gap) - 48)
                         previous = _middle_cut(summary, room) if room else ""
                         summary = (previous + "\n" + gap).strip()
@@ -1201,7 +1290,7 @@ class Filter:
                     "dropped": dropped_total,
                     "summary": summary,
                 }
-                self._put_state(chat_id, st)
+                self._put_state(state_id, st)
                 after = total(cut, dropped_total, note_raw(dropped_total, summary))
                 how = "removed (summary failed, note incomplete)" if failed else (
                     "summarized" if v.summarize and request is not None else "dropped"
@@ -1211,16 +1300,38 @@ class Filter:
                     f"Context trimmed: {len(gone)} older messages {how}, ~{before / 1000:.1f}k → ~{after / 1000:.1f}k tokens",
                 )
 
-        self._archive_flush(chat_id)
-
         pin = pin_for(cut)
-        if pin >= 0 and _image_count(work[pin]):
+        if pin >= 0 and pin != newest and _image_count(work[pin]):
             work[pin] = _without_images(work[pin])
+            measure()
+
+        # Last resort: what must be kept is still over budget. Cut the middle out of its biggest
+        # messages, far enough that the next tool rounds fit too, and remember the size so that
+        # every later request cuts them in exactly the same way.
+        excess = total(cut, dropped_total, note_raw(dropped_total, summary)) - budget
+        if excess > 0:
+            excess += budget * (1 - ratio)
+            count = 0
+            for i in sorted(([pin] if pin >= 0 else []) + list(range(cut, len(work))), key=lambda n: raws[n], reverse=True):
+                text = _text(work[i].get("content"))
+                if excess <= 0 or len(text) < 2000:
+                    break
+                per_char = max(_count_tokens(text), 1.0) * k / len(text)
+                size = max(len(text) - int(excess / per_char) - 200, 1000)
+                short = self._squeeze(chat_id, work[i], size)
+                if short is work[i]:
+                    continue
+                excess -= (len(text) - len(_text(short.get("content")))) * per_char
+                work[i] = short
+                squeezed[keys[i]] = size
+                count += 1
+            if count:
+                st = {**st, "squeezed": dict(list(squeezed.items())[-50:])}
+                self._put_state(state_id, st)
+                await self._status(emit, f"Context: cut the middle out of {count} message(s) too long for the context window")
+
+        self._archive_flush(chat_id)
         kept = ([work[pin]] if pin >= 0 else []) + work[cut:]
-        kept_raws = ([raws[pin]] if pin >= 0 else []) + raws[cut:]
-        final = total(cut, dropped_total, note_raw(dropped_total, summary))
-        if final > budget:
-            self._squeeze(kept, kept_raws, final - budget, k)
 
         note = self._note(dropped_total, summary) if dropped_total else ""
         if old_note:
@@ -1232,7 +1343,7 @@ class Filter:
         if v.auto_calibrate:
             raw = sum(self._raw_tokens(m, images=False) for m in out)
             has_images = any(_image_count(m) for m in out)
-            self._remember(self._pending, chat_id, (model_id, raw, has_images, ctx))
+            self._remember(self._pending, _reply_id(chat_id, meta), (chat_id, model_id, raw, has_images, ctx))
         return out
 
     # -------------------------------------------------------------------- hooks
@@ -1299,7 +1410,8 @@ class Filter:
         try:
             usage = event.get("usage") if isinstance(event, dict) else None
             if usage:
-                self._record_usage(str((__metadata__ or {}).get("chat_id") or ""), usage)
+                meta = __metadata__ or {}
+                self._record_usage(_reply_id(str(meta.get("chat_id") or ""), meta), usage)
         except Exception:
             log.debug("context_trim: usage not read from stream", exc_info=True)
         return event
@@ -1314,7 +1426,7 @@ class Filter:
             chat_id = str(body.get("chat_id") or (__metadata__ or {}).get("chat_id") or "")
             last = (body.get("messages") or [{}])[-1]
             usage = last.get("usage") or (last.get("info") or {}).get("usage") or last.get("info") or {}
-            self._record_usage(chat_id, usage)
+            self._record_usage(_reply_id(chat_id, __metadata__ or {}), usage)
         except Exception:
             log.debug("context_trim: calibration skipped", exc_info=True)
         return body

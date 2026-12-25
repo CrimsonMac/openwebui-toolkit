@@ -1,7 +1,7 @@
 """
 title: Chat History
 author: Crimson
-version: 1.1.0
+version: 1.1.1
 description: Lets the model look up parts of the current chat that the Context Trim filter shortened or removed to save context - search them by words, or read one message in full by its number. Needs the Context Trim filter, which stores them.
 """
 
@@ -102,7 +102,12 @@ class Tools:
         :return: The text of that message, or of the requested part.
         """
         data = self._load(__metadata__)
-        entry = data.get(str(int(number)))
+        try:
+            number = int(str(number).strip().lstrip("#"))
+            part = int(part)
+        except (TypeError, ValueError):
+            return "Error: number and part must be whole numbers, for example read_chat_message(number=12)."
+        entry = data.get(str(number))
         if entry is None:
             if not data:
                 return "Nothing from this chat has been removed or shortened, so everything is still in the conversation above."
@@ -111,7 +116,7 @@ class Tools:
         text = entry.get("text", "")
         size = max(self.valves.part_chars, 500)
         parts = max((len(text) + size - 1) // size, 1)
-        part = min(max(int(part), 1), parts)
+        part = min(max(part, 1), parts)
         piece = text[(part - 1) * size : part * size]
-        more = f"\n[part {part} of {parts}; call read_chat_message(number={int(number)}, part={part + 1}) for the next]" if part < parts else ""
-        return f"{self._label(str(int(number)), entry)}:\n{piece}{more}"
+        more = f"\n[part {part} of {parts}; call read_chat_message(number={number}, part={part + 1}) for the next]" if part < parts else ""
+        return f"{self._label(str(number), entry)}:\n{piece}{more}"
