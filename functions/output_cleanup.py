@@ -1,7 +1,7 @@
 """
 title: Output Cleanup
 author: Crimson
-version: 1.0.0
+version: 1.0.1
 required_open_webui_version: 0.5.0
 description: Tidies replies from local models after they finish - removes leaked chat-template tokens, cuts a paragraph that got stuck repeating, and collapses runs of blank lines. Code blocks are left untouched.
 """
@@ -58,7 +58,7 @@ def _cut_repetition(text: str, min_repeats: int, min_chars: int):
     lines = text.rstrip().split("\n")
     if len(lines) >= min_repeats * 2:
         probe = lines[-2].strip() if lines[-2].strip().startswith(lines[-1].strip()) and lines[-2].strip() else lines[-1].strip()
-        if len(probe) >= min_chars:
+        if len(probe) >= min_chars and not probe.startswith("|"):  # equal table rows can be real data
             body = lines[:-1] if probe != lines[-1].strip() else lines
             n = 0
             for ln in reversed(body):
@@ -96,7 +96,8 @@ class Filter:
         if v.strip_tokens:
             def strip(s: str) -> str:
                 had = TOKENS.search(s)
-                s = TOKENS.sub("", s)
+                # A closing </s> after an opening <s> is strike-through markup, not a leaked token.
+                s = TOKENS.sub(lambda m: m.group(0) if m.group(0) == "</s>" and "<s>" in s[: m.start()] else "", s)
                 return ROLE_LINE.sub("", s) if had else s
 
             text = _outside_code(text, strip)

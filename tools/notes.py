@@ -1,7 +1,7 @@
 """
 title: Notes
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 description: A persistent notebook the model can write to and search, kept per user on the server. For facts, preferences and project details that should survive across chats.
 """
 
@@ -40,12 +40,26 @@ class Tools:
         return os.path.join(_dir(), f"{uid}.json")
 
     def _load(self, user: dict) -> list:
+        """Raises OSError when the file exists but cannot be opened, so it is never replaced by an empty one."""
+        path = self._path(user)
         try:
-            with open(self._path(user), encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            return data if isinstance(data, list) else []
-        except (OSError, ValueError):
+            if isinstance(data, list):
+                return data
+        except FileNotFoundError:
             return []
+        except ValueError:
+            pass
+        os.replace(path, f"{path}.corrupt-{int(time.time())}")  # damaged: keep it aside
+        return []
+
+    @staticmethod
+    def _id(value) -> int:
+        try:
+            return int(str(value).strip().lstrip("#"))
+        except ValueError:
+            return -1
 
     def _save(self, user: dict, notes: list) -> None:
         os.makedirs(_dir(), exist_ok=True)
@@ -77,13 +91,15 @@ class Tools:
         :param tags: Optional comma-separated tags, for example "server, network".
         :return: Confirmation with the note id.
         """
-        title, content = title.strip(), content.strip()
+        title, content = str(title or "").strip(), str(content or "").strip()
+        if isinstance(tags, (list, tuple)):
+            tags = ",".join(str(t) for t in tags)
         if not title or not content:
             return "Error: title and content are both required."
         if len(content) > self.valves.max_note_chars:
             return f"Error: note too long ({len(content)} characters, limit {self.valves.max_note_chars}). Shorten it or split it."
         notes = self._load(__user__)
-        tag_list = [t.strip().lower() for t in tags.split(",") if t.strip()]
+        tag_list = [t.strip().lower() for t in str(tags or "").split(",") if t.strip()]
         now = time.time()
         for n in notes:
             if n["title"].lower() == title.lower():
@@ -150,8 +166,8 @@ class Tools:
         :return: The full note.
         """
         for n in self._load(__user__):
-            if n["id"] == int(note_id):
-                return self._clip(self._line(n, full=True))
+            if n["id"] == self._id(note_id):
+                return self._line(n, full=True)
         return f"Error: there is no note #{note_id}."
 
     async def delete_note(self, note_id: int, __user__: dict = None) -> str:
@@ -162,9 +178,9 @@ class Tools:
         :return: Confirmation.
         """
         notes = self._load(__user__)
-        keep = [n for n in notes if n["id"] != int(note_id)]
+        keep = [n for n in notes if n["id"] != self._id(note_id)]
         if len(keep) == len(notes):
             return f"Error: there is no note #{note_id}."
         self._save(__user__, keep)
-        gone = next(n for n in notes if n["id"] == int(note_id))
+        gone = next(n for n in notes if n["id"] == self._id(note_id))
         return f"Deleted note #{note_id} '{gone['title']}'."

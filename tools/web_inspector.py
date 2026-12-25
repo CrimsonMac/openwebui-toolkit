@@ -1,7 +1,7 @@
 """
 title: Web Inspector
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 description: Look at a website the way a browser's network tab does. Send any HTTP request with your own method, headers, cookies and body and read the status, headers, cookies and body that come back. Keeps cookies per chat, so a login carries over to the next request. Profiles a site (server, framework, language, TLS certificate, security headers, how missing pages are answered), tells real pages from custom "not found" pages, searches page source with a regex, lists forms, scripts and comments, and reads TLS certificates. Runs on the Open WebUI server with full TLS, so it works where the browser code interpreter cannot open connections. Standard library only. Refuses private and local addresses unless allowed.
 """
 
@@ -16,6 +16,8 @@ import re
 import secrets
 import socket
 import ssl
+import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -159,7 +161,8 @@ SIGNS = (
 WHERE_TEXT = {"server": "Server header", "powered": "X-Powered-By header", "header": "header", "cookie": "cookie", "html": "page source", "error": "its page for a missing path"}
 
 _JARS: dict = {}  # chat key -> {domain: {name: {"value": str, "secure": bool}}}
-_BAD_CERT: dict = {}  # (host, port) -> why the certificate did not verify
+_BAD_CERT: dict = {}  # (host, port) -> (why the certificate did not verify, when that was seen)
+BAD_CERT_SECONDS = 600  # after this the certificate is checked again
 
 
 class _Page(HTMLParser):
@@ -257,30 +260,38 @@ def _parse(html: str, base: str) -> _Page:
     return page
 
 
-def _resolve(host: str, port: int, allow_private: bool) -> str:
+def _resolve(host: str, port: int, allow_private: bool) -> list:
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except socket.gaierror as e:
+    except (socket.gaierror, UnicodeError) as e:
         raise ValueError(f"cannot resolve host '{host}' (the name does not exist in DNS, or DNS is unreachable)") from e
-    ips = []
-    for info in infos:
-        ip = info[4][0]
-        if ip not in ips:
-            ips.append(ip)
+    ips = list(dict.fromkeys(info[4][0] for info in infos))
     if not allow_private:
         for ip in ips:
             if not ipaddress.ip_address(ip.split("%")[0]).is_global:
                 raise ValueError(f"'{host}' points to a private or local address ({ip}); the administrator can allow this in the tool's valves (allow_private_addresses)")
-    return ips[0]
+    return ips
+
+
+def _dial(ips: list, port: int, timeout: float) -> tuple:
+    """Connect to the first address that answers. Returns (socket, address)."""
+    for n, ip in enumerate(ips):
+        try:
+            return socket.create_connection((ip, port), timeout), ip
+        except OSError:
+            if n == len(ips) - 1:
+                raise
+    raise ValueError("the host has no address")
 
 
 class _Conn(http.client.HTTPConnection):
-    """Connects to the address that was checked, so the name cannot resolve to something else in between."""
+    """Connects to the addresses that were checked, so the name cannot resolve to something else in between."""
 
+    ips: list = []
     ip = ""
 
     def connect(self):
-        self.sock = socket.create_connection((self.ip, self.port), self.timeout)
+        self.sock, self.ip = _dial(self.ips, self.port, self.timeout)
 
 
 class _TLSConn(_Conn):
@@ -298,17 +309,28 @@ def _unverified() -> ssl.SSLContext:
     return ctx
 
 
-def _inflate(raw: bytes, encoding: str) -> bytes:
+def _inflate(raw: bytes, encoding: str, limit: int) -> tuple:
+    """Unpacked body and whether it was cut. The limit counts unpacked bytes: 3 MB can unpack to 3 GB."""
     encoding = encoding.lower().strip()
     if encoding not in ("gzip", "x-gzip", "deflate"):
-        return raw
+        return raw, False
     for wbits in (47, -15):  # gzip or zlib wrapper, then raw deflate
         try:
-            d = zlib.decompressobj(wbits)
-            return d.decompress(raw) + d.flush()
+            data = zlib.decompressobj(wbits).decompress(raw, limit + 1)
+            return data[:limit], len(data) > limit
         except zlib.error:
             continue
-    return raw
+    return raw, False
+
+
+def _ascii_url(url: str) -> str:
+    """Addresses are often written with spaces or letters such as ö, which HTTP does not allow as they are."""
+    u = urllib.parse.urlsplit(url)
+    netloc = u.netloc
+    if not netloc.isascii():
+        netloc = netloc.replace(u.hostname or "", (u.hostname or "").encode("idna").decode("ascii"))
+    safe = "/%:@!$&'()*+,;=~-._?[]{}|\"<>\\^`"  # everything else stays as written, since test payloads depend on it
+    return urllib.parse.urlunsplit((u.scheme, netloc, urllib.parse.quote(u.path, safe=safe.replace("?", "")), urllib.parse.quote(u.query, safe=safe), ""))
 
 
 def _decode(raw: bytes, ctype: str) -> str:
@@ -324,14 +346,14 @@ def _decode(raw: bytes, ctype: str) -> str:
 
 def _one(method: str, url: str, headers: dict, body: Optional[bytes], opt: dict, max_bytes: Optional[int] = None) -> dict:
     """One request, no redirects followed. Returns everything that came back."""
-    u = urllib.parse.urlsplit(url)
+    u = urllib.parse.urlsplit(_ascii_url(url))
     if u.scheme not in ("http", "https"):
         raise ValueError("only http and https URLs are supported")
     if not u.hostname:
         raise ValueError("the URL has no host")
     tls = u.scheme == "https"
     port = u.port or (443 if tls else 80)
-    ip = _resolve(u.hostname, port, opt["allow_private"])
+    ips = _resolve(u.hostname, port, opt["allow_private"])
     path = (u.path or "/") + ("?" + u.query if u.query else "")
     send = {"User-Agent": opt["user_agent"], "Accept": "text/html,application/json;q=0.9,*/*;q=0.8", "Accept-Language": "en,*;q=0.5", "Accept-Encoding": "gzip, deflate"}
     have = {k.lower() for k in send}
@@ -343,37 +365,44 @@ def _one(method: str, url: str, headers: dict, body: Optional[bytes], opt: dict,
     info = {"tls": None}
     key = (u.hostname, port)
     started = time.monotonic()
+    seen = _BAD_CERT.get(key)
+    if seen and (not opt["continue_on_bad_certificate"] or time.time() - seen[1] > BAD_CERT_SECONDS):
+        _BAD_CERT.pop(key, None)
     for attempt in (0, 1):
         if tls:
             conn = _TLSConn(u.hostname, port, timeout=opt["timeout"])
             conn.ctx = _unverified() if key in _BAD_CERT else ssl.create_default_context()
         else:
             conn = _Conn(u.hostname, port, timeout=opt["timeout"])
-        conn.ip = ip
+        conn.ips = ips
         try:
             conn.request(method, path, body=body, headers=send)
+            if tls:  # before the response: a server that closes the connection takes the socket with it
+                info["tls"] = {"version": conn.sock.version(), "cipher": (conn.sock.cipher() or ("",))[0], "problem": (_BAD_CERT.get(key) or (None,))[0]}
             r = conn.getresponse()
-            if tls:
-                info["tls"] = {"version": conn.sock.version(), "cipher": (conn.sock.cipher() or ("",))[0], "problem": _BAD_CERT.get(key)}
             limit = max_bytes or opt["max_bytes"]
-            raw = b"" if method == "HEAD" else r.read(limit + 1)
-            cut = len(raw) > limit
+            raw, late = b"", False
+            while method != "HEAD" and len(raw) <= limit:
+                part = r.read1(65536)
+                if not part:
+                    break
+                raw += part
+                if time.monotonic() - started > 2 * opt["timeout"]:  # the timeout itself only limits each single wait
+                    late = True
+                    break
+            cut = late or len(raw) > limit
             hdrs = r.getheaders()
             enc = next((val for k, val in hdrs if k.lower() == "content-encoding"), "")
-            data = raw[:limit] if cut else raw
-            if enc and not cut:
-                data = _inflate(data, enc)
-            elif enc:
-                try:
-                    data = zlib.decompressobj(47).decompress(data)
-                except zlib.error:
-                    pass
-            info.update(status=r.status, reason=r.reason or "", version="HTTP/1.0" if r.version == 10 else "HTTP/1.1", headers=hdrs, body=data, cut=cut, url=url, ip=ip, seconds=time.monotonic() - started, method=method)
+            data = raw[:limit]
+            if enc:
+                data, too_big = _inflate(data, enc, limit)
+                cut = cut or too_big
+            info.update(status=r.status, reason=r.reason or "", version="HTTP/1.0" if r.version == 10 else "HTTP/1.1", headers=hdrs, body=data, cut=cut, url=url, ip=conn.ip, seconds=time.monotonic() - started, method=method)
             return info
         except ssl.SSLCertVerificationError as e:
             if attempt or not opt["continue_on_bad_certificate"]:
                 raise ValueError(f"the TLS certificate of {u.hostname} did not verify: {e.verify_message or e}") from e
-            _BAD_CERT[key] = e.verify_message or str(e)
+            _BAD_CERT[key] = (e.verify_message or str(e), time.time())
             if len(_BAD_CERT) > 500:
                 _BAD_CERT.pop(next(iter(_BAD_CERT)))
         finally:
@@ -488,7 +517,7 @@ def _exchange(method: str, url: str, headers: dict, cookies: dict, body: Optiona
         hdrs = dict(headers)
         own = dict(cookies)
         if host != first_host:  # credentials given for one host are not handed to another
-            hdrs = {k: v for k, v in hdrs.items() if k.lower() not in ("authorization", "cookie", "proxy-authorization")}
+            hdrs = {k: v for k, v in hdrs.items() if k.lower() in ("accept", "accept-language", "content-type", "user-agent")}
             own = {}
         jar_part = _jar_cookies(jar, url)
         explicit = next((v for k, v in hdrs.items() if k.lower() == "cookie"), "")
@@ -664,17 +693,18 @@ def _notes(resp: dict, view: dict, chain: list, method: str) -> list:
     if weak:
         notes.append("Session cookie flags: " + "; ".join(weak) + ".")
     if resp["cut"]:
-        notes.append("The download was cut at the size limit; the body is longer than shown.")
+        notes.append("The download was cut at the size or time limit; the body is longer than shown.")
     return notes
 
 
 def _cert(host: str, port: int, opt: dict) -> dict:
     """Certificate and connection facts for host:port, verified if possible."""
-    ip = _resolve(host, port, opt["allow_private"])
-    out = {"ip": ip, "problem": ""}
+    ips = _resolve(host, port, opt["allow_private"])
+    out = {"ip": ips[0], "problem": ""}
     for ctx in (ssl.create_default_context(), _unverified()):
         try:
-            with socket.create_connection((ip, port), opt["timeout"]) as raw:
+            raw, out["ip"] = _dial(ips, port, opt["timeout"])
+            with raw:
                 with ctx.wrap_socket(raw, server_hostname=host) as s:
                     der = s.getpeercert(True) or b""
                     cert = s.getpeercert() or {}
@@ -744,6 +774,42 @@ def _full_url(url: str) -> str:
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
         url = "https://" + url
     return url
+
+
+def _yes(value) -> bool:
+    """Models sometimes send "false" as text."""
+    return value.strip().lower() in ("true", "yes", "1", "on") if isinstance(value, str) else bool(value)
+
+# Python's regex engine cannot be interrupted and holds up the whole server while it runs, and a pattern
+# such as (a+)+$ can take hours. A separate process can be stopped.
+_MATCHER = """
+import json, re, sys
+job = json.load(sys.stdin)
+rx = re.compile(job["pattern"], job["flags"])
+out = []
+if job["lines"] is not None:
+    for i, line in enumerate(job["lines"]):
+        m = rx.search(line)
+        if m:
+            out.append([i, m.start(), m.end()])
+else:
+    for m in rx.finditer(job["text"]):
+        out.append([m.start(), m.end(), m.group(0), m.groups(), m.groupdict()])
+        if len(out) >= job["limit"]:
+            break
+json.dump(out, sys.stdout)
+"""
+
+
+def _match(pattern: str, flags: int, text: str = "", lines=None, limit: int = 101, timeout: float = 5.0) -> list:
+    job = json.dumps({"pattern": pattern, "flags": int(flags), "text": text, "lines": lines, "limit": limit})
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", _MATCHER], input=job, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"the pattern took longer than {timeout:.0f} seconds. Nested repeats such as (a+)+ cause this; write a simpler pattern") from None
+    if done.returncode != 0:
+        raise ValueError("the pattern could not be run: " + (done.stderr.strip().splitlines() or ["unknown error"])[-1])
+    return json.loads(done.stdout)
 
 
 class Tools:
@@ -840,13 +906,16 @@ class Tools:
                 return f"Error: method {method} is switched off. Allowed: {', '.join(allowed)}. The administrator can change this in the tool's valves."
             hdrs = _pairs(headers)
             data = None
+            if isinstance(body, (dict, list)):
+                body = json.dumps(body, ensure_ascii=False)
+            ignored = bool(body) and method in ("GET", "HEAD", "OPTIONS")
             if body and method not in ("GET", "HEAD", "OPTIONS"):
                 data = str(body).encode("utf-8")
                 if not any(k.lower() == "content-type" for k in hdrs):
                     hdrs["Content-Type"] = "application/json" if str(body).lstrip()[:1] in ("{", "[") else "application/x-www-form-urlencoded"
             jar = self._jar(__metadata__, __user__)
             await self._status(__event_emitter__, f"{method} {url[:80]}", False)
-            resp, chain = await asyncio.to_thread(_exchange, method, url, hdrs, _cookie_pairs(cookies), data, bool(follow_redirects), jar, self._opt())
+            resp, chain = await asyncio.to_thread(_exchange, method, url, hdrs, _cookie_pairs(cookies), data, _yes(follow_redirects), jar, self._opt())
         except Exception as e:
             await self._status(__event_emitter__, "Request failed", True)
             return self._error(e)
@@ -888,6 +957,8 @@ class Tools:
         elif show != "headers":
             out.append("\nBody: empty")
         notes = _notes(resp, view, chain, method)
+        if ignored:
+            notes.append("The body was not sent: only POST and similar methods carry one. Set method to POST to send it.")
         if notes:
             out.append("\nNotes:\n" + "\n".join(f"- {n}" for n in notes))
         return "\n".join(out)
@@ -977,6 +1048,9 @@ class Tools:
             same_home = _same(_norm(mview["text"], token), _norm(view["text"]))
             what = "the same page as the address profiled (probably a single-page app or catch-all route)" if same_home else f"a page titled \"{mview['title'] or '(no title)'}\""
             out.append(f"- /{token} returns 200 with {what}. SOFT 404: on this site status 200 does not mean a page exists.")
+        elif missing["status"] not in (404, 410):
+            soft = True
+            out.append(f"- /{token} returns {missing['status']} {missing['reason']}, not 404. This status says nothing about whether a path exists here (a block, a login wall, a rate limit or an error answers first).")
         else:
             default = _detect(None, "", mview["source"][:20000])
             kind = f"the default page of {', '.join(default)}" if default else ("a custom page written by the application" if len(mview["text"]) > 400 else "a short plain page")
@@ -996,7 +1070,7 @@ class Tools:
             notes.append("A 'hint' rests on one weak signal. Confirm it with a second, different kind of evidence before stating it as fact.")
         notes.append("Headers and cookie names can be changed, removed, or belong to a proxy or CDN in front of the real application. Versions shown are what the server claims.")
         if soft:
-            notes.append("Because of the soft 404, test whether paths exist with check_paths, which compares page content, not with status codes.")
+            notes.append("Because missing pages do not give 404 here, test whether paths exist with check_paths, which compares page content, not with status codes.")
         out.append("\nNotes:\n" + "\n".join(f"- {n}" for n in notes))
         await self._status(__event_emitter__, "Profile ready", True)
         return "\n".join(out)
@@ -1013,8 +1087,11 @@ class Tools:
         """
         try:
             base = _full_url(url)
-            if not urllib.parse.urlsplit(base).path:
-                base += "/"
+            b = urllib.parse.urlsplit(base)
+            folder = b.path or "/"
+            if not folder.endswith("/"):  # /app is a folder to add to, /index.html is a file next to the paths
+                folder = folder.rsplit("/", 1)[0] + "/" if "." in folder.rsplit("/", 1)[1] else folder + "/"
+            base = urllib.parse.urlunsplit((b.scheme, b.netloc, folder, "", ""))
             wanted = [p.strip() for p in re.split(r"[,\n]", str(paths or "")) if p.strip()]
             if not wanted:
                 return "Error: give at least one path."
@@ -1043,7 +1120,7 @@ class Tools:
 
         (b1, n1, t1), (b2, n2, t2) = baseline
         stable = b1["status"] == b2["status"] and (_same(n1, n2) if b1["status"] not in REDIRECTS else loc(b1, t1) == loc(b2, t2))
-        head = f"How {urllib.parse.urlsplit(base).netloc} answers a path that cannot exist: {b1['status']} {b1['reason']}, {_fmt_size(len(b1['body']))}"
+        head = f"Paths are added to {base}\nHow {urllib.parse.urlsplit(base).netloc} answers a path that cannot exist: {b1['status']} {b1['reason']}, {_fmt_size(len(b1['body']))}"
         if b1["status"] in REDIRECTS:
             head += f", redirect to {_header(b1, 'Location')}"
         soft = b1["status"] not in (404, 410)
@@ -1051,7 +1128,7 @@ class Tools:
             head += ". This is not a 404, so status codes alone are misleading here; the lines below compare content."
         lines, failures, real = [], 0, 0
         for p in wanted:
-            target = urllib.parse.urljoin(base, p.lstrip("/") if base.endswith("/") else p)
+            target = urllib.parse.urljoin(base, "./" + p.lstrip("/"))
             try:
                 r = await asyncio.to_thread(fetch, target)
                 failures = 0
@@ -1134,29 +1211,28 @@ class Tools:
             return self._error(e)
         text = _decode(resp["body"], _header(resp, "Content-Type"))
         try:
-            rx = re.compile(str(pattern), re.I)
+            source = str(pattern)
+            re.compile(source, re.I)
             literal = ""
         except re.error as e:
-            rx = re.compile(re.escape(str(pattern)), re.I)
+            source = re.escape(str(pattern))
             literal = f" (not a valid regex: {e}; searched as plain text)"
         # Minified files are one huge line: break them at statement ends so a "line" stays readable.
         lines = text.splitlines()
         if lines and max(len(line) for line in lines) > 2000:
             lines = [piece for line in lines for piece in re.split(r"(?<=[;{}>])", line)]
         ctx = max(0, min(3, int(context_lines or 0)))
-        hits, shown, last = 0, [], -1
-        for i, line in enumerate(lines):
-            m = rx.search(line)
-            if not m:
-                continue
-            hits += 1
-            if hits > 40:
-                continue
+        try:
+            found = await asyncio.to_thread(_match, source, re.I, "", lines)
+        except Exception as e:
+            return f"Error: {e}."
+        hits, shown, last = len(found), [], -1
+        for i, begin, end in found[:40]:
             for j in range(max(i - ctx, last + 1), min(i + ctx, len(lines) - 1) + 1):
                 piece = lines[j]
                 if j == i:
-                    a, b = max(0, m.start() - 140), min(len(piece), m.end() + 140)
-                    piece = ("..." if a else "") + piece[a : m.start()] + ">>" + piece[m.start() : m.end()] + "<<" + piece[m.end() : b] + ("..." if b < len(piece) else "")
+                    a, b = max(0, begin - 140), min(len(piece), end + 140)
+                    piece = ("..." if a else "") + piece[a:begin] + ">>" + piece[begin:end] + "<<" + piece[end:b] + ("..." if b < len(piece) else "")
                 else:
                     piece = piece[:200]
                 shown.append(f"{j + 1}: {piece.strip()}")
@@ -1200,8 +1276,8 @@ class Tools:
         out.append(f"\nScript files ({len(page.scripts)}), plus {page.inline_scripts} inline scripts:")
         out += [f"- {s}" for s in page.scripts[:30]]
         endpoints = []
-        for m in re.finditer(r"[\"'`]((?:https?:)?/[A-Za-z0-9_\-./]*(?:api|graphql|rest|ajax|v\d)[A-Za-z0-9_\-./?=&{}]*)[\"'`]", view["source"]):
-            if m.group(1) not in endpoints and len(m.group(1)) < 160:
+        for m in re.finditer(r"[\"'`]((?:https?:)?/[A-Za-z0-9_\-./?=&{}]{1,158})[\"'`]", view["source"]):
+            if m.group(1) not in endpoints and re.search(r"api|graphql|rest|ajax|v\d", re.split(r"[?=&{]", m.group(1))[0]):
                 endpoints.append(m.group(1))
         if endpoints:
             out.append(f"\nAPI-looking addresses in the source ({len(endpoints)}):")
@@ -1260,7 +1336,7 @@ class Tools:
         :return: The kept cookies per host with their values.
         """
         jar = self._jar(__metadata__, __user__)
-        if clear:
+        if _yes(clear):
             count = sum(len(c) for c in jar.values())
             jar.clear()
             return f"Deleted {count} cookies. The next request is sent without any."

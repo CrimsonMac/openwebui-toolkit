@@ -32,6 +32,7 @@ P = load("functions/pc_agent.py", "pc_agent")
 S.Agent.ping_seconds = 0.2
 S.Agent.retry_seconds = 0.1
 S.Agent.grace_seconds = 1
+S.Agent.kill_seconds = 1
 S.Agent.remind_every = 10_000  # the memory reminder has its own test
 
 TMP = Path(tempfile.mkdtemp())
@@ -46,8 +47,8 @@ FAKE = TMP / "fake_agent.py"
 FAKE.write_text(textwrap.dedent(f"""
     import json, os, sys, time
     with open({str(LOG)!r}, "a") as f:
-        f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd()}}) + "\\n")
-    task = sys.argv[sys.argv.index("-p") + 1]
+        task = sys.stdin.read()
+        f.write(json.dumps({{"argv": sys.argv[1:], "cwd": os.getcwd(), "prompt": task}}) + "\\n")
     def out(e): print(json.dumps(e), flush=True)
     out({{"type": "system", "subtype": "init", "session_id": "sess-1"}})
     behavior = open({str(TMP / "behavior")!r}).read().strip() if os.path.exists({str(TMP / "behavior")!r}) else ""
@@ -107,6 +108,36 @@ FAKE.write_text(textwrap.dedent(f"""
         out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Heard: " + (" || ".join(heard) or "nothing")}}]}}}})
         out({{"type": "result", "subtype": "success", "num_turns": 7, "duration_ms": 500, "session_id": "sess-1"}})
         sys.exit(0)
+    if behavior == "die-early-once":
+        os.remove({str(TMP / "behavior")!r})
+        sys.exit(3)
+    if behavior == "expired" and "--resume" in sys.argv:
+        out({{"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["No conversation found with session ID: x"], "session_id": "sess-1"}})
+        sys.exit(1)
+    if behavior == "backend-down-once":
+        os.remove({str(TMP / "behavior")!r})
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "API Error: 500 backend down"}}]}}}})
+        out({{"type": "result", "subtype": "success", "is_error": True, "result": "API Error: 500 backend down", "session_id": "sess-1"}})
+        sys.exit(1)
+    if behavior == "turn-limit":
+        out({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "id": "m1", "name": "Bash", "input": {{"command": "ls"}}}}]}}}})
+        out({{"type": "result", "subtype": "error_max_turns", "is_error": True, "num_turns": 1, "session_id": "sess-1"}})
+        sys.exit(1)
+    if task == "noisy":
+        sys.stderr.write("warning\\n" * 40000)
+        sys.stdout.write("5\\n[1]\\n")
+        sys.stdout.flush()
+        sys.stdout.buffer.write(b"\\xff\\xfe not text\\n")
+        sys.stdout.flush()
+    if task == "stubborn":
+        import signal
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        open({str(TMP / "stubborn.up")!r}, "w").close()
+        out({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Not listening."}}]}}}})
+        time.sleep(60)
+    if task == "leaves-child":
+        import subprocess
+        subprocess.Popen(["sleep", "20"], start_new_session=True)  # keeps stdout open
     if task == "slow":
         time.sleep(1.5)
     if task == "hang":
@@ -313,7 +344,7 @@ def _auto_continue():
     text, statuses = asyncio.run(ask(make_pipe(), "announce", chat="c7"))
     runs = calls()[before:]
     assert len(runs) == 2, "an announcement without action is continued once"
-    assert runs[1]["argv"][runs[1]["argv"].index("-p") + 1] == S.CONTINUE_PROMPT
+    assert runs[1]["prompt"] == S.CONTINUE_PROMPT
     assert "--resume" in runs[1]["argv"], "the continue resumes the same session"
     assert "Auto-continue 1" in text and "Done: " in text, text
     assert statuses[-1].startswith("Done"), statuses
@@ -388,34 +419,39 @@ def test_only_chat_messages_reach_the_pc_and_hints_are_stripped():
 
     hinted = "fix the tests\n\n[Hint: these may fit this message: skills test-writing (load with view_skill first). Use them if they help.]"
     text, _ = asyncio.run(ask(make_pipe(), hinted, chat="c5"))
-    task = calls()[-1]["argv"][calls()[-1]["argv"].index("-p") + 1]
+    task = calls()[-1]["prompt"]
     assert task == "fix the tests", task
 
 
-def interrupt_with(task, chat, message):
-    """Starts a task, drops its reply the way Open WebUI does when a message is sent mid-run, then sends it."""
-    async def go():
-        statuses = []
+async def start_and_drop(task, chat, until):
+    """Starts a task and drops its reply, the way Open WebUI does when a message is sent or stop is pressed."""
+    statuses = []
 
-        async def emitter(event):
-            statuses.append(event["data"]["description"])
+    async def emitter(event):
+        statuses.append(event["data"]["description"])
 
-        pipe = make_pipe()
-        gen = pipe.pipe({"messages": [{"role": "user", "content": task}]}, __user__={"id": "u", "valves": pipe.UserValves()},
-                        __metadata__={"chat_id": chat}, __event_emitter__=emitter)
+    pipe = make_pipe()
+    gen = pipe.pipe({"messages": [{"role": "user", "content": task}]}, __user__={"id": "u", "valves": pipe.UserValves()},
+                    __metadata__={"chat_id": chat}, __event_emitter__=emitter)
 
-        async def consume():
-            async for _ in gen:
-                pass
-
-        reply = asyncio.ensure_future(consume())
-        while not any("Working in" in s for s in statuses):
-            await asyncio.sleep(0.02)
-        reply.cancel()  # what Open WebUI does to the streaming reply when a message is sent mid-run
-        try:
-            await reply
-        except asyncio.CancelledError:
+    async def consume():
+        async for _ in gen:
             pass
+
+    reply = asyncio.ensure_future(consume())
+    while not until(statuses):
+        await asyncio.sleep(0.02)
+    reply.cancel()
+    try:
+        await reply
+    except asyncio.CancelledError:
+        pass
+
+
+def interrupt_with(task, chat, message, until=lambda statuses: any("Working in" in s for s in statuses)):
+    """Starts a task and sends a message while it runs."""
+    async def go():
+        await start_and_drop(task, chat, until)
         return await ask(make_pipe(), message, chat=chat)
     return asyncio.run(go())
 
@@ -460,13 +496,13 @@ def test_messages_sent_mid_run_reach_the_agent():
     before = len(calls())
     text, _ = interrupt_with("listen-late", "c11", "and write a summary")
     runs = calls()[before:]
-    assert len(runs) == 2 and runs[1]["argv"][runs[1]["argv"].index("-p") + 1] == "and write a summary", runs
+    assert len(runs) == 2 and runs[1]["prompt"] == "and write a summary", runs
     assert "Passing on the message" in text, text
 
     before = len(calls())
     text, _ = interrupt_with("listen-late", "c11", "pause")
     runs = calls()[before:]
-    wrap = runs[-1]["argv"][runs[-1]["argv"].index("-p") + 1]
+    wrap = runs[-1]["prompt"]
     assert len(runs) == 2 and "Wrap up calmly" in wrap and "PROGRESS.md" in wrap, "a late pause still gets a wrap-up turn"
     assert "_Paused." in text and "Auto-continue" not in text, text
 
@@ -476,7 +512,7 @@ def test_messages_sent_mid_run_reach_the_agent():
 
     pid_file = TMP / "hang.pid"
     pid_file.unlink(missing_ok=True)
-    text, _ = interrupt_with("hang", "c12", "/stop")
+    text, _ = interrupt_with("hang", "c12", "/stop", until=lambda _: pid_file.exists() and pid_file.read_text())
     assert "Stopping the running task" in text, text
     pid = int(pid_file.read_text())
     for _ in range(50):
@@ -569,6 +605,120 @@ def test_long_runs_are_told_to_keep_notes():
         S.Agent.remind_every = 10_000
         (WORK / "PROGRESS.md").unlink(missing_ok=True)
     assert "steps have passed since" not in text[text.index("Heard: "):], "notes kept up to date need no reminder"
+
+
+def test_prompt_arrives_whole():
+    for text in ("- fix the tests\n- run them", "--permission-mode=bypassPermissions", "x" * 200_000):
+        asyncio.run(ask(make_pipe(), text, chat="p1"))
+        assert calls()[-1]["prompt"] == text and text not in calls()[-1]["argv"]
+
+
+def test_failures_do_not_lose_the_task():
+    behavior = TMP / "behavior"
+    try:
+        behavior.write_text("die-early-once")
+        before = len(calls())
+        text, _ = asyncio.run(ask(make_pipe(), "rename foo to bar", chat="f1"))
+        assert [c["prompt"] for c in calls()[before:]] == ["rename foo to bar"] * 2 and "Done: rename foo to bar" in text, text
+
+        behavior.write_text("backend-down-once")
+        before = len(calls())
+        text, statuses = asyncio.run(ask(make_pipe(), "work", chat="f2"))
+        assert len(calls()) - before == 2 and "reported an error: API Error: 500" in text, text
+        assert statuses[-1].startswith("Done")
+
+        behavior.write_text("expired")
+        S.Handler.agent.state.update("f3", session_id="gone")
+        before = len(calls())
+        text, _ = asyncio.run(ask(make_pipe(), "go on", chat="f3"))
+        runs = calls()[before:]
+        assert [c["prompt"] for c in runs] == ["go on"] * 2 and "--resume" not in runs[1]["argv"], runs
+        assert "no longer exists" in text and "Done: go on" in text, text
+
+        behavior.write_text("turn-limit")
+        before = len(calls())
+        text, _ = asyncio.run(ask(make_pipe(max_turns=1), "limited", chat="f4"))
+        assert len(calls()) - before == 1 and "(the limit)" in text, text
+    finally:
+        behavior.write_text("")
+
+
+def test_odd_agents_cannot_block_the_server():
+    text, _ = asyncio.run(ask(make_pipe(), "noisy", chat="o1"))
+    assert "Done: noisy" in text, text
+    start = time.monotonic()
+    text, _ = asyncio.run(ask(make_pipe(), "leaves-child", chat="o2"))
+    assert "Done: leaves-child" in text and time.monotonic() - start < 10, text
+    start = time.monotonic()
+    interrupt_with("stubborn", "o3", "/stop", until=lambda _: (TMP / "stubborn.up").exists())
+    while S.Handler.agent.busy.locked() and time.monotonic() - start < 8:
+        time.sleep(0.05)
+    assert not S.Handler.agent.busy.locked(), "an agent that ignores the stop signal is killed"
+    command, ARGS.command = ARGS.command, ["/does/not/exist"]
+    try:
+        text, _ = asyncio.run(ask(make_pipe(), "hi", chat="o4"))
+        assert "hit an error" in text and not S.Handler.agent.busy.locked(), text
+    finally:
+        ARGS.command = command
+
+
+def queued_with(messages, chat, stop=False):
+    """Another chat's task runs; this chat sends messages one after the other, each ending the reply before it."""
+    async def go():
+        blocker = asyncio.ensure_future(ask(make_pipe(), "slow", chat=chat + "-other"))
+        await asyncio.sleep(0.4)
+        dropped = messages if stop else messages[:-1]
+        for message in dropped:
+            await start_and_drop(message, chat, lambda statuses: any("Queued" in x for x in statuses))
+        text = "" if stop else (await ask(make_pipe(), messages[-1], chat=chat))[0]
+        await blocker
+        return text
+    return asyncio.run(go())
+
+
+def test_waiting_tasks_are_neither_lost_nor_run_after_a_stop():
+    before = len(calls())
+    text = queued_with(["build the parser", "use python 3.11"], "q1")
+    mine = [c["prompt"] for c in calls()[before:] if c["prompt"] != "slow"]
+    assert mine == ["build the parser\n\nuse python 3.11"], mine
+    assert "Done: build the parser" in text, text
+
+    before = len(calls())
+    text = queued_with(["build the lexer", "/where"], "q2")
+    mine = [c["prompt"] for c in calls()[before:] if c["prompt"] != "slow"]
+    assert mine == ["build the lexer"] and "Working folder" in text and "Done: build the lexer" in text, (mine, text)
+
+    before = len(calls())
+    text = queued_with(["build the linker", "/stop"], "q3")
+    time.sleep(0.5)
+    assert "Removed the waiting task" in text and all(c["prompt"] == "slow" for c in calls()[before:]), text
+
+    before = len(calls())
+    queued_with(["delete everything"], "q4", stop=True)
+    time.sleep(1.5)
+    assert all(c["prompt"] == "slow" for c in calls()[before:]), "a stopped task must not start later"
+    assert not S.Handler.agent.waiting and not S.Handler.agent.busy.locked()
+
+
+def test_message_that_arrives_as_the_task_ends_is_run():
+    run = S.Run("late", lambda event: True, TMP / "late-inbox")
+    run.send("first")
+    run.close()
+    run.send("second")
+    assert run.leftover == ["first", "second"]
+    halted = S.Run("late", lambda event: True, TMP / "late-inbox")
+    halted.send("first")
+    halted.halted = True
+    halted.close()
+    assert halted.leftover == []
+
+    # The whole way: the run closes while the reply that sent the message follows it.
+    agent, events = S.Handler.agent, []
+    run = S.Run("late2", None, TMP / "late-inbox2")
+    run.close()
+    run.finished.set()
+    follow = lambda event: events.append(event) or True
+    assert agent.join(run, "and the docs", "", follow) == "and the docs"
 
 
 if __name__ == "__main__":

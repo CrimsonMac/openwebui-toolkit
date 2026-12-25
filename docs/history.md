@@ -218,3 +218,26 @@ Each defect was reproduced with a stub first and now has a regression test. Not 
 - **Cache Watch 1.1.0** also watches tool rounds, so a trim inside a long reply is no longer reported as a miss on the next message.
 - **Chat History 1.1.1** accepts `#12` and answers bad numbers with an error text.
 - **Known and left alone:** archives and trim state of deleted chats are never cleaned up.
+
+## 2026-12-25: Project audit, part 3: tools, small functions and PC Agent
+
+Each defect was reproduced first and has a regression test. Not deployed.
+
+- **PC Agent server:**
+  - The prompt goes to stdin. Messages starting with `-` failed as unknown options, and very long ones could not be started.
+  - A failing model server ended the task as "Done"; it is now waited out like a crash. A crash before the first reply replaced the task by "Continue the task"; now the same prompt is sent again.
+  - A second message to a waiting chat replaced the first one, and a waiting task could start after it had been stopped.
+  - Messages sent during a pause wrap-up or in the moment a task ends are no longer dropped.
+  - An agent session that no longer exists is replaced by a fresh one; before, the chat failed until `/new`.
+  - An agent that ignores the stop signal is killed after 10 seconds. A full error pipe or a leftover child process can no longer block the server. The step limit really limits, Ctrl+C ends the agent, and unexpected errors are shown in the chat.
+- **Calculator & Time 1.1.0:** `comb(3000000,1500000)` stalled the server for 20 seconds. "today" included the time of day, so countdowns were a day short, and it ignored the timezone valve. Results were rounded to 12 digits. Month arithmetic could give negative days.
+- **Text Utilities 1.1.0 and Web Inspector 1.1.0:** a pattern such as `(\w+\s?)+$` could stop the whole server; patterns now have five seconds. The similarity figure for longer texts was close to random (8 % to 97 % for the same size of change).
+- **Web Inspector 1.1.0:** HTTPS servers that close the connection always failed. A small compressed response could fill the memory. Also fixed: the certificate valve was ignored for known hosts, `check_paths` dropped the last part of the base address, and custom credential headers followed redirects to other hosts.
+- **Web Reader 1.1.0:** the private-address check could be bypassed by a name that changes between two lookups. Pages wrapped in a form came back empty, and links in menus were missing. Proxies from the environment are no longer used, because the proxy would then choose the address.
+- **Smaller:** Notes never overwrites a damaged file. Second Opinion answers titles and tags with one call and keeps old drafts out of the history. Output Cleanup leaves equal table rows alone. Steady Vision no longer changes old messages. Security Tools knows yescrypt's hashcat mode, carrier-grade NAT and PowerShell's Base64. Tools accept numbers and booleans sent as text.
+- **Verified:** full offline suite. Web Reader and Web Inspector against public sites. The server with the real Claude Code and a local stand-in for the model API: a prompt starting with `-`, a 200 KB prompt, an expired session and a failing backend. No model was loaded.
+
+### Findings about the installed setup (nothing changed there)
+
+- Every installed extension matched the repository before this audit. Three skills are older than the repository (`ollama-tuning`, `openwebui-extension-author`, `web-app-testing`).
+- Open items that need a setting, a restart or a model rebuild are in [status.md](status.md).

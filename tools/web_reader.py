@@ -1,14 +1,16 @@
 """
 title: Web Reader
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 description: Fetch a web page and return its readable text, or list its links. Standard library only. Refuses private and local addresses unless allowed.
 """
 
 import asyncio
+import http.client
 import ipaddress
 import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,7 +18,8 @@ from html.parser import HTMLParser
 
 from pydantic import BaseModel, Field
 
-SKIP = {"script", "style", "noscript", "svg", "canvas", "iframe", "template", "head", "nav", "footer", "aside", "form", "button", "select"}
+SKIP = {"script", "style", "noscript", "svg", "canvas", "iframe", "template", "head", "button", "select"}
+MENU = {"nav", "footer", "aside"}  # no text from these, but their links count
 BLOCK = {"p", "div", "section", "article", "main", "br", "tr", "table", "ul", "ol", "blockquote", "pre", "header", "figure", "dd", "dt"}
 VOID = {"br", "img", "hr", "input", "meta", "link", "source", "wbr", "area", "base", "col", "embed", "track"}
 
@@ -29,6 +32,7 @@ class _Extractor(HTMLParser):
         self.links: list = []
         self.title = ""
         self._skip = 0
+        self._menu = 0
         self._in_title = False
         self._href = None
         self._link_text: list = []
@@ -43,7 +47,11 @@ class _Extractor(HTMLParser):
             return
         if self._skip:
             return
-        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        if tag in MENU:
+            self._menu += 1
+        elif self._menu and tag != "a":
+            return
+        elif tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self.out.append("\n\n" + "#" * int(tag[1]) + " ")
         elif tag == "li":
             self.out.append("\n- ")
@@ -70,6 +78,10 @@ class _Extractor(HTMLParser):
             if text:
                 self.links.append((text[:100], self._href))
             self._href = None
+        elif tag in MENU:
+            self._menu = max(0, self._menu - 1)
+        elif self._menu:
+            return
         elif tag in BLOCK or tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self.out.append("\n")
 
@@ -79,7 +91,8 @@ class _Extractor(HTMLParser):
             return
         if self._skip:
             return
-        self.out.append(data)
+        if not self._menu:
+            self.out.append(data)
         if self._href is not None:
             self._link_text.append(data)
 
@@ -90,43 +103,87 @@ class _Extractor(HTMLParser):
         return re.sub(r"\n{3,}", "\n\n", t).strip()
 
 
-def _check_host(url: str, allow_private: bool) -> None:
+def _check_url(url: str) -> None:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError("only http and https URLs are supported")
     if not parsed.hostname:
         raise ValueError("the URL has no host")
-    if allow_private:
-        return
+
+
+def _ascii_url(url: str) -> str:
+    """Addresses are often written with spaces or letters such as ö, which HTTP does not allow as they are."""
+    u = urllib.parse.urlsplit(url)
+    netloc = u.netloc
+    if not netloc.isascii():
+        netloc = netloc.replace(u.hostname or "", (u.hostname or "").encode("idna").decode("ascii"))
+    safe = "/%:@!$&'()*+,;=~-._"
+    return urllib.parse.urlunsplit((u.scheme, netloc, urllib.parse.quote(u.path, safe=safe), urllib.parse.quote(u.query, safe=safe + "?"), ""))
+
+
+def _dial(host: str, port: int, timeout: float, allow_private: bool) -> socket.socket:
+    """Resolve, check and connect in one place, so the name cannot point somewhere else after the check."""
     try:
-        infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443, proto=socket.IPPROTO_TCP)
-    except socket.gaierror as e:
-        raise ValueError(f"cannot resolve host '{parsed.hostname}'") from e
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0].split("%")[0])
-        if not ip.is_global:
-            raise ValueError(f"'{parsed.hostname}' points to a private or local address; the administrator can allow this in the tool's valves")
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError) as e:
+        raise ValueError(f"cannot resolve host '{host}'") from e
+    ips = list(dict.fromkeys(info[4][0] for info in infos))
+    if not allow_private and not all(ipaddress.ip_address(ip.split("%")[0]).is_global for ip in ips):
+        raise ValueError(f"'{host}' points to a private or local address; the administrator can allow this in the tool's valves")
+    for n, ip in enumerate(ips):
+        try:
+            return socket.create_connection((ip, port), timeout)
+        except OSError:
+            if n == len(ips) - 1:
+                raise
+    raise ValueError(f"cannot resolve host '{host}'")
 
 
-class _Redirects(urllib.request.HTTPRedirectHandler):
-    allow_private = False
+def _handlers(allow_private: bool) -> list:
+    class Conn(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = _dial(self.host, self.port, self.timeout, allow_private)
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _check_host(newurl, self.allow_private)  # every hop is checked, not only the first URL
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+    class TLSConn(http.client.HTTPSConnection):
+        def connect(self):
+            self.sock = self._context.wrap_socket(_dial(self.host, self.port, self.timeout, allow_private), server_hostname=self.host)
+
+    # Every connection goes through _dial, those after a redirect included. Proxies from the
+    # environment are not used: with one, the proxy and not this check would pick the address.
+    class HTTP(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            return self.do_open(Conn, req)
+
+    class HTTPS(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(TLSConn, req)
+
+    class Redirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _check_url(newurl)
+            return super().redirect_request(req, fp, code, msg, headers, _ascii_url(newurl))
+
+    return [HTTP(), HTTPS(), Redirects(), urllib.request.ProxyHandler({})]
 
 
 def _fetch(url: str, timeout: int, max_bytes: int, allow_private: bool, user_agent: str):
-    _check_host(url, allow_private)
-    handler = _Redirects()
-    handler.allow_private = allow_private
-    opener = urllib.request.build_opener(handler)
-    req = urllib.request.Request(url, headers={"User-Agent": user_agent, "Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.5", "Accept-Language": "en,*;q=0.5"})
+    _check_url(url)
+    opener = urllib.request.build_opener(*_handlers(allow_private))
+    req = urllib.request.Request(_ascii_url(url), headers={"User-Agent": user_agent, "Accept": "text/html,text/plain,application/json;q=0.9,*/*;q=0.5", "Accept-Language": "en,*;q=0.5"})
+    deadline = time.monotonic() + 2 * timeout  # the timeout itself only limits each single wait
     with opener.open(req, timeout=timeout) as r:
         ctype = r.headers.get_content_type()
         charset = r.headers.get_content_charset()
-        raw = r.read(max_bytes + 1)
-        return r.geturl(), ctype, charset, raw[:max_bytes], len(raw) > max_bytes
+        raw, late = b"", False
+        while len(raw) <= max_bytes:
+            part = r.read1(65536)
+            if not part:
+                break
+            raw += part
+            if time.monotonic() > deadline:
+                late = True
+                break
+        return r.geturl(), ctype, charset, raw[:max_bytes], late or len(raw) > max_bytes
 
 
 def _decode(raw: bytes, charset) -> str:
@@ -165,6 +222,8 @@ class Tools:
     def _error(e: Exception) -> str:
         if isinstance(e, urllib.error.HTTPError):
             return f"Error: the server answered HTTP {e.code} {e.reason}."
+        if isinstance(e, urllib.error.URLError) and isinstance(e.reason, (TimeoutError, socket.timeout)):
+            return "Error: the page took too long to answer."
         if isinstance(e, urllib.error.URLError):
             return f"Error: could not connect ({e.reason})."
         if isinstance(e, (TimeoutError, socket.timeout)):
@@ -206,7 +265,7 @@ class Tools:
                     if start + cap < len(text):
                         tail = f"\n\n[More text follows. Call read_webpage again with start={start + cap}.]"
                     elif cut:
-                        tail = "\n\n[The download was cut at the size limit; the page is longer than shown.]"
+                        tail = "\n\n[The download was cut at the size or time limit; the page is longer than shown.]"
                     result = head + part + tail
         except Exception as e:
             result = self._error(e)

@@ -169,6 +169,14 @@ def test_upload_knowledge():
     assert bad.returncode != 0 and "HTTP 401" in bad.stderr
 
 
+def test_details():
+    T = sec.Tools()
+    assert "36100" in run(T.identify_hash("$y$j9T$oJqQoBLMgF5$77xERSZazujSxPgj6nYmzH5r0O2HelZJUyfW.ta7vxD"))
+    assert "Get-Process" in run(T.decode_text("RwBlAHQALQBQAHIAbwBjAGUAcwBzAA=="))
+    assert "carrier-grade" in run(T.subnet_info("100.64.1.1/10")) and "multicast" in run(T.subnet_info("224.0.0.1"))
+    assert "(private)" in run(T.subnet_info("10.0.0.1/8")) and "(public)" in run(T.subnet_info("8.8.8.8"))
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

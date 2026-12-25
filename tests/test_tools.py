@@ -53,6 +53,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(302)
             self.send_header("Location", "http://127.0.0.1:1/secret")
             self.end_headers()
+        elif self.path == "/to-local":
+            self.send_response(302)
+            self.send_header("Location", "http://localhost:1/secret")
+            self.end_headers()
+        elif self.path == "/webforms":
+            self._send(b'<html><body><nav><a href="/menu">Menu text</a></nav><form><p>Inside the form</p></form><footer><a href="/foot">Foot</a></footer></body></html>', "text/html")
+        elif self.path == "/wiki/K%C3%B6ln%20und%20mehr":
+            self._send("<html><body><p>Köln page</p></body></html>".encode(), "text/html; charset=utf-8")
         elif self.path == "/img":
             self._send(b"\x89PNG", "image/png")
         elif self.path == "/api/tags":
@@ -150,13 +158,77 @@ def test_web_reader():
     links = run(T.list_links(f"{BASE}/page", "pricing"))
     assert links == f"Pricing info - {BASE}/docs/pricing", links
 
-    # A public-looking page must not be able to redirect into the private network.
-    handler = W._Redirects()
+
+def test_web_reader_checks_every_connection():
+    """Redirects into the private network, and names that point somewhere else the second time they are looked up."""
+    import socket
+    W = load("web_reader")
+    T = W.Tools()
+    port = int(BASE.rsplit(":", 1)[1])
+    real_lookup, real_connect, dialled, answers = socket.getaddrinfo, socket.create_connection, [], []
+
+    def lookup(host, p, *a, **kw):
+        ip = answers.pop(0) if answers else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, p))]
+
+    def connect(address, *a, **kw):
+        dialled.append(address[0])
+        return real_connect(("127.0.0.1", port), *a, **kw)  # the "public" site is the local test server
+
+    socket.getaddrinfo, socket.create_connection = lookup, connect
     try:
-        handler.redirect_request(None, None, 302, "", {}, "http://127.0.0.1:1/secret")
-        raise AssertionError("redirect to a local address was allowed")
-    except ValueError:
-        pass
+        answers[:] = ["93.184.216.34", "127.0.0.1"]
+        assert "# Heading" in run(T.read_webpage(f"http://rebind.example:{port}/page"))
+        assert dialled == ["93.184.216.34"], "connect to the address that was checked"
+        dialled.clear()
+        answers[:] = ["93.184.216.34", "127.0.0.1"]
+        assert "private or local address" in run(T.read_webpage(f"http://public.example:{port}/to-local"))
+        assert dialled == ["93.184.216.34"]
+    finally:
+        socket.getaddrinfo, socket.create_connection = real_lookup, real_connect
+
+
+def test_web_reader_keeps_forms_and_menu_links():
+    W = load("web_reader")
+    T = W.Tools()
+    T.valves.allow_private_addresses = True
+    out = run(T.read_webpage(f"{BASE}/webforms"))
+    assert "Inside the form" in out and "Menu text" not in out, out
+    links = run(T.list_links(f"{BASE}/webforms"))
+    assert f"Menu text - {BASE}/menu" in links and f"Foot - {BASE}/foot" in links, links
+    assert "Köln page" in run(T.read_webpage(f"{BASE}/wiki/Köln und mehr"))
+
+
+def test_slow_patterns_and_long_texts():
+    import time
+    T = load("text_utils").Tools()
+    started = time.monotonic()
+    out = run(T.regex_find(r"(\w+\s?)+$", "a" * 40 + "!"))
+    assert out.startswith("Error: the pattern took longer") and time.monotonic() - started < 9, out
+    assert "groups=('b', None)" in run(T.regex_find("(b)|(c)", "abc")) and "{'n': '7'}" in run(T.regex_find(r"(?P<n>\d)", "é7"))
+    assert run(T.regex_find("ABC", "abc", ignore_case="false")) == "No matches."
+    lines = [f"line number {i} says something" for i in range(60)]
+    for changed in (3, 30, 57):
+        other = lines[:changed] + ["a new text here now"] + lines[changed + 1:]
+        share = float(run(T.compare_texts("\n".join(lines), "\n".join(other))).split("Similarity ")[1].split("%")[0])
+        assert 95 < share < 100, share
+    assert run(T.transform_lines("1,250\n30\n2.5", "sort_numeric")) == "2.5\n30\n1,250"
+    assert run(T.encode_decode("w7_Dvg==", "base64_decode")) == "ÿþ"
+    assert "2 distinct" in run(T.word_frequency("one two two", top="5"))
+
+
+def test_notes_are_never_lost():
+    T = load("notes").Tools()
+    u = {"id": "careful"}
+    run(T.save_note("Long", "x" * 3999, ["a", "b"], __user__=u))
+    assert run(T.read_note("#1", __user__=u)).endswith("x" * 3999)
+    path = Path(T._path(u))
+    path.write_text("[ oops")
+    run(T.save_note("New", "text", __user__=u))
+    assert [p for p in path.parent.glob(path.name + ".corrupt-*") if "oops" in p.read_text()]
+    assert run(T.read_note("abc", __user__=u)).startswith("Error")
+
+
 
 
 def test_ollama_status():

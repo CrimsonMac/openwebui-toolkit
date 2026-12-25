@@ -85,6 +85,9 @@ def test_output_cleanup():
     assert c(normal) == normal
     short = "| a | b |\n" + "\n".join(["|---|---|"] * 7)
     assert c(short) == short, "short repeated lines such as table rules are left alone"
+    table = "| host | state |\n|---|---|\n" + "\n".join(["| 10.0.0.1 | filtered |"] * 7)
+    assert c(table) == table, "equal table rows are data"
+    assert c("Was <s>10</s> now 8.") == "Was <s>10</s> now 8." and c("Done.</s>") == "Done."
     two = "Yes.\n\n" + para + "\n\n" + para
     assert c(two) == two, "two in a row is not a loop"
 
@@ -273,6 +276,34 @@ def test_steady_vision():
     task = {"messages": [{"role": "user", "content": "look", "images": ["AAAA"]}]}
     assert run(F.inlet(dict(task), __metadata__={"task": "title_generation"})) == task
 
+
+
+def test_steady_vision_keeps_old_messages_the_same():
+    F = load("steady_vision").Filter()
+    photo = {"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image_url", "image_url": {"url": "data:x"}}]}
+    chat = [photo]
+    first = run(F.inlet({"messages": [dict(photo)]}))
+    assert first["options"]["think"] is False
+    for n in range(6):
+        chat += [{"role": "assistant", "content": f"a{n}"}, {"role": "user", "content": f"q{n}"}]
+    late = run(F.inlet({"messages": [dict(m) for m in chat]}))
+    assert late["messages"][0] == first["messages"][0], "the start of the prompt must not change"
+    assert "options" not in late, "the settings end with the lookback"
+
+
+def test_second_opinion_small_jobs_and_history():
+    P = load("second_opinion").Pipe()
+    P.valves.answer_model, P.valves.review_model = "big", "other"
+    calls.clear()
+    replies[:] = ["A title"]
+    assert run(P.pipe({"messages": [{"role": "user", "content": "title?"}]}, __user__={"id": "u"}, __task__="title_generation")) == "A title"
+    assert len(calls) == 1
+    replies[:] = ["first", "NO ISSUES"]
+    shown = run(P.pipe({"messages": [{"role": "user", "content": "q"}]}, __user__={"id": "u"}))
+    assert "Draft and review" in shown
+    calls.clear()
+    run(P.pipe({"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": shown}, {"role": "user", "content": "q2"}]}, __user__={"id": "u"}))
+    assert calls[0]["messages"][1]["content"] == "first"
 
 
 def test_filters_leave_pc_agent_alone():

@@ -1,7 +1,7 @@
 """
 title: Security Tools
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 description: Helpers for security work that a model should not do from memory - look up a CVE (NVD, EPSS, known-exploited flag), compute a CVSS 3.x score from a vector, identify a hash type, peel encodings off a string, decode a JWT, and work out a subnet.
 """
 
@@ -32,7 +32,7 @@ HASHES = (
     (r"\$1\$[^$]{1,8}\$[./A-Za-z0-9]{22}", "md5crypt", "500", "md5crypt"),
     (r"\$5\$(rounds=\d+\$)?[^$]{1,16}\$[./A-Za-z0-9]{43}", "sha256crypt", "7400", "sha256crypt"),
     (r"\$6\$(rounds=\d+\$)?[^$]{1,16}\$[./A-Za-z0-9]{86}", "sha512crypt", "1800", "sha512crypt"),
-    (r"\$y\$.+", "yescrypt", "none", "crypt"),
+    (r"\$y\$.+", "yescrypt", "36100 (hashcat 8 or later)", "crypt"),
     (r"\$argon2(id|i|d)\$.+", "Argon2", "see hashcat --help", "argon2"),
     (r"\$apr1\$[^$]{1,8}\$[./A-Za-z0-9]{22}", "Apache apr1 MD5", "1600", "md5crypt-long"),
     (r"\$[PH]\$[./A-Za-z0-9]{31}", "phpass (WordPress, phpBB)", "400", "phpass"),
@@ -64,6 +64,8 @@ def _severity(score: float) -> str:
 
 
 def _printable(b: bytes) -> str:
+    if len(b) >= 4 and len(b) % 2 == 0 and b[1::2].count(0) > len(b) * 0.4:
+        return _printable(b.decode("utf-16-le", "replace").encode("utf-8", "replace"))  # PowerShell -enc
     try:
         s = b.decode("utf-8")
     except UnicodeDecodeError:
@@ -270,7 +272,7 @@ class Tools:
         except ValueError as e:
             return f"Error: {e}"
         net, ip = iface.network, iface.ip
-        kind = "loopback" if ip.is_loopback else "link-local" if ip.is_link_local else "private" if ip.is_private else "public"
+        kind = "loopback" if ip.is_loopback else "link-local" if ip.is_link_local else "multicast" if ip.is_multicast else "private" if ip.is_private else "public" if ip.is_global else "reserved or shared (for example carrier-grade NAT), not reachable from the internet"
         out = [f"Address {ip} ({kind}), network {net}"]
         if net.version == 4:
             usable = max(net.num_addresses - 2, 0) if net.prefixlen < 31 else net.num_addresses

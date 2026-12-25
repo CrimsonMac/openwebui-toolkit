@@ -20,7 +20,7 @@ for t in tests/test_*.py tests/check_repo.py; do python "$t" || break; done
 | `test_functions.py` | The smaller filters, actions and pipes. Checks that every `inlet`, `request` and `outlet` skips PC Agent chats. `stream` hooks are exempt: they only read token usage. |
 | `test_memory.py` | The Memory tool and Auto Memory, which share one store. Includes similar and non-Latin project names, unreadable files and temporary chats. |
 | `test_coach.py` | Tool Coach hint matching, including skill IDs that differ from names. |
-| `test_pc_agent.py` | The PC Agent pipe and server, with a fake agent that prints the agent's stream-json. Covered behaviours: hang, announce-and-stop, crash, rejection, slow, blocked, mid-run messages, pause, `/stop`, stuck detection. |
+| `test_pc_agent.py` | The PC Agent pipe and server, with a fake agent that prints the agent's stream-json. Covered behaviours: odd and very long prompts, a failing backend, an expired session, waiting tasks, an agent that ignores signals, hang, announce-and-stop, crash, rejection, slow, blocked, mid-run messages, pause, `/stop`, stuck detection. |
 | `test_web_inspector.py` | Web Inspector against a local site: login, cookies, redirects, a section that answers missing pages with 200, and TLS when `openssl` is installed. |
 | `test_security.py` | Security tools and the knowledge uploader. |
 | `test_tools.py` | The offline tools, plus network tools against a local server. |

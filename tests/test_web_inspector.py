@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -69,6 +70,29 @@ class Site(BaseHTTPRequestHandler):
             self.reply(200, ("cookie=" + cookie + "|x=" + self.headers.get("X-Test", "")).encode(), "text/plain")
         elif path == "/gz":
             self.reply(200, gzip.compress(b'{"items": [1, 2, 3]}'), "application/json", [("Content-Encoding", "gzip")])
+        elif path == "/bomb":
+            self.reply(200, gzip.compress(b"0" * 30_000_000), "text/plain", [("Content-Encoding", "gzip")])
+        elif path == "/closing":
+            self.reply(200, b"<html><title>Closing</title><body>bye</body></html>", headers=[("Connection", "close")])
+            self.close_connection = True
+        elif path == "/to-other":
+            self.reply(302, headers=[("Location", f"http://localhost:{self.server.server_port}/echo")])
+        elif path == "/drip":
+            self.send_response_only(200)
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b"x")
+                    time.sleep(0.2)
+            except OSError:
+                pass
+        elif path.startswith("/blocked/"):
+            self.reply(403, b"blocked", "text/plain")
+        elif path == "/app/admin":
+            self.reply(200, b"<html><title>App admin</title><body>" + b"panel " * 50 + b"</body></html>")
+        elif path == "/st%C3%A4dte%20liste":
+            self.reply(200, b"cities", "text/plain")
         elif path == "/admin":
             self.reply(403, b"<html><title>403 Forbidden</title><body>Forbidden</body></html>")
         elif path == "/app.js":
@@ -249,10 +273,55 @@ def test_tls():
     assert "admin.lab.internal" in out and "days left" in out and "SHA-256 fingerprint" in out
     out = run(T.site_profile(f"https://127.0.0.1:{port}/", __metadata__={"chat_id": "t"}))
     assert "TLS:\n- Connection: TLSv1" in out and "Strict-Transport-Security" in out
+    # A server that closes the connection takes the socket with it.
+    out = run(T.http_request(f"https://127.0.0.1:{port}/closing", __metadata__={"chat_id": "t"}))
+    assert "-> 200 OK" in out and "TLSv1" in out and "Closing" in out, out
+    # Switching the valve off counts at once, also for hosts seen before.
     T.valves.continue_on_bad_certificate = False
-    W._BAD_CERT.clear()
     assert "did not verify" in run(T.http_request(f"https://127.0.0.1:{port}/about", __metadata__={"chat_id": "t"}))
     assert "TLS handshake failed" in run(T.http_request(f"https://127.0.0.1:{BASE.rsplit(':', 1)[1]}/", __metadata__={"chat_id": "t"}))
+
+
+def test_limits():
+    T = tools()
+    T.valves.max_download_mb = 1
+    out = run(T.http_request(f"{BASE}/bomb", __metadata__=META))
+    assert "of 1048576)" in out and "cut at the size or time limit" in out, out[-400:]
+    T.valves.timeout = 1
+    started = time.monotonic()
+    out = run(T.http_request(f"{BASE}/drip", __metadata__=META))
+    assert time.monotonic() - started < 4 and "cut at the size or time limit" in out, out
+    started = time.monotonic()
+    assert W._match("x", 0, "axa")[0][:2] == [1, 2]
+    out = run(T.find_in_page(f"{BASE}/about", r"(\w+\s?)+\d$", __metadata__=META))
+    assert "the pattern took longer" in out or "No match" in out
+    assert time.monotonic() - started < 9
+
+
+def test_arguments_the_way_models_send_them():
+    T = tools()
+    out = run(T.http_request(f"{BASE}/account", follow_redirects="false", __metadata__={"chat_id": "args"}))
+    assert "302" in out.splitlines()[0], out
+    run(T.http_request(f"{BASE}/login", method="POST", body={"user": "a", "ok": True}, __metadata__={"chat_id": "args"}))
+    assert Site.seen[-1][3] == '{"user": "a", "ok": true}'
+    out = run(T.http_request(f"{BASE}/about", body="a=1", __metadata__={"chat_id": "args"}))
+    assert "The body was not sent" in out
+    run(T.http_request(f"{BASE}/", __metadata__={"chat_id": "args"}))
+    assert "PHPSESSID" in run(T.cookie_jar(clear="false", __metadata__={"chat_id": "args"}))
+    assert "cities" in run(T.http_request(f"{BASE}/städte liste", __metadata__=META))
+
+
+def test_credentials_stay_with_their_host():
+    T = tools()
+    out = run(T.http_request(f"{BASE}/to-other", headers="X-Test: secret-key", __metadata__={"chat_id": "other"}))
+    assert "x=" in out and "secret-key" not in out, out
+
+
+def test_paths_are_added_to_the_base():
+    T = tools()
+    out = run(T.check_paths(f"{BASE}/app", "/admin, nothing", __metadata__=META))
+    assert f"Paths are added to {BASE}/app/" in out and "/admin: 200" in out and "App admin" in out, out
+    assert f"Paths are added to {BASE}/app/\n" in run(T.check_paths(f"{BASE}/app/index.html?x=1", "admin", __metadata__=META))
 
 
 if __name__ == "__main__":

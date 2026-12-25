@@ -71,3 +71,10 @@ Rules the code and setup depend on, with the reason for each. Change one only on
 35. **Temporary chats leave nothing on disk:** no trim state, no archive, no memory state. The cost is that removed messages cannot be looked up.
 36. **A message is recognised without what other filters add to it.** Trim state is anchored on message content, and hints, time stamps and image rules are added after Context Trim has run. A new filter that writes into user messages must be added to `_ADDED_RE` in `context_trim.py`, or every trim is forgotten on the next turn.
 37. **Trim state belongs to a chat and a model.** Models answering side by side see different histories.
+
+## Tools that must not stall the server
+
+38. **Text from a model never decides how long the server is busy.** Regular expressions run in a separate process with a time limit, because Python cannot interrupt one. Large arithmetic is refused up front, and downloads have a limit on unpacked size and on total time.
+39. **Resolve, check and connect in one step.** A tool that refuses private addresses connects to the address it checked. Looking the name up a second time lets it point somewhere else.
+40. **The PC Agent's prompt goes to the agent on stdin.** As an argument, a message starting with `-` is read as an option, and more than 128 KB cannot be passed at all.
+41. **A message is only given up when it was answered.** Queued messages are taken over by the chat's next message, a crash before the first reply sends the same prompt again, and a message that arrives as a task ends starts a new one.

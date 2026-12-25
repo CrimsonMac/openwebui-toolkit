@@ -1,7 +1,7 @@
 """
 title: Ollama Status
 author: Crimson
-version: 1.0.0
+version: 1.0.1
 description: Lets the model see the local Ollama server - installed models, what is loaded, memory use and the CPU/GPU split, and a model's parameters. Unloading is off by default.
 """
 
@@ -115,7 +115,9 @@ class Tools:
         det, info = d.get("details", {}), d.get("model_info", {})
 
         def find(suffix):
-            return next((v for k, v in info.items() if k.endswith(suffix)), None)
+            # Models with vision or audio list those parts too, sometimes first.
+            own = info.get(str(info.get("general.architecture")) + suffix)
+            return own if own is not None else next((v for k, v in info.items() if k.endswith(suffix)), None)
 
         out = [
             f"{model}: {det.get('parameter_size', '?')} parameters, {det.get('quantization_level', '?')}, format {det.get('format', '?')}, family {det.get('family', '?')}",

@@ -1,7 +1,7 @@
 """
 title: Steady Vision
 author: Crimson
-version: 1.2.0
+version: 1.2.1
 required_open_webui_version: 0.5.0
 description: Makes answers about images consistent and stops the model from thinking in circles about them. While an image is in the recent conversation it switches the thinking phase off, lowers the sampling temperature, switches off the presence penalty that pushes the model toward unusual words, and tells the model to report only what it can clearly see. Warns when the model's own Advanced Params keep thinking on. Text-only chats are left alone. For Ollama models.
 """
@@ -75,11 +75,8 @@ class Filter:
         if not isinstance(msgs, list) or not msgs or (__metadata__ or {}).get("task"):
             return body
         v = self.valves
-        if not any(_has_image(m) for m in msgs[-max(v.lookback_messages, 1):]):
-            return body
-
         if v.add_rules:
-            # Every image message gets the same rules on every turn, so the prompt cache holds.
+            # Every image message gets the same rules on every turn, also when the image is long ago, so the prompt cache holds.
             for m in msgs:
                 if m.get("role") != "user" or not _has_image(m):
                     continue
@@ -89,6 +86,9 @@ class Filter:
                         m["content"] = c + [{"type": "text", "text": RULES}]
                 elif MARK not in str(c or ""):
                     m["content"] = f"{c or ''}\n\n{RULES}".strip()
+
+        if not any(_has_image(m) for m in msgs[-max(v.lookback_messages, 1):]):
+            return body
 
         model = __model__ or {}
         # Sampling options under "options" are an Ollama convention; other backends may reject them.

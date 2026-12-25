@@ -1,7 +1,7 @@
 """
 title: Second Opinion
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 required_open_webui_version: 0.5.0
 description: A model entry that answers with one model, has a second model review the draft for errors, and lets the first revise. Slower (three generations, and Ollama swaps models if both do not fit in memory), but catches mistakes a single model misses.
 """
@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from pydantic import BaseModel, Field
 
+WORK = re.compile(r"\n*<details>\s*<summary>Draft and review</summary>.*?</details>", re.DOTALL)
 NOISE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 REVIEW_SYSTEM = (
@@ -75,6 +76,7 @@ class Pipe:
         __user__: Optional[dict] = None,
         __request__: Any = None,
         __event_emitter__: Optional[Callable[[dict], Awaitable[None]]] = None,
+        __task__: Optional[str] = None,
     ) -> str:
         v = self.valves
 
@@ -86,7 +88,8 @@ class Pipe:
             return "Second Opinion is not configured: set `answer_model` (and optionally `review_model`) in this function's valves."
         reviewer = v.review_model or v.answer_model
         messages = [
-            {"role": m.get("role"), "content": m.get("content")}
+            # Earlier drafts and reviews are for the reader; the model should only see the final replies.
+            {"role": m.get("role"), "content": WORK.sub("", m["content"]) if isinstance(m.get("content"), str) else m.get("content")}
             for m in body.get("messages", [])
             if m.get("role") in ("system", "user", "assistant")
         ]
@@ -99,6 +102,10 @@ class Pipe:
             user = Users.get_user_by_id((__user__ or {}).get("id"))
             if inspect.isawaitable(user):
                 user = await user
+
+            if __task__:
+                # Titles, tags and other small jobs of Open WebUI need no review.
+                return await self._complete(__request__, user, v.answer_model, messages)
 
             await status(f"Drafting with {v.answer_model}…")
             draft = await self._complete(__request__, user, v.answer_model, messages)

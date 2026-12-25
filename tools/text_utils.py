@@ -1,15 +1,18 @@
 """
 title: Text Utilities
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 description: Exact text operations that language models get wrong by eye - counting, comparing, sorting, regex matching, hashing, encoding and JSON validation. No dependencies, no network.
 """
 
+import asyncio
 import base64
 import difflib
 import hashlib
 import json
 import re
+import subprocess
+import sys
 import unicodedata
 import urllib.parse
 from collections import Counter
@@ -19,6 +22,83 @@ MAX_OUT = 6000
 
 def _clip(s: str) -> str:
     return s if len(s) <= MAX_OUT else s[:MAX_OUT] + f"\n[... output cut, {len(s) - MAX_OUT} more characters]"
+
+
+def _yes(value) -> bool:
+    """Models sometimes send "false" as text."""
+    return value.strip().lower() in ("true", "yes", "1", "on") if isinstance(value, str) else bool(value)
+
+
+def _num(value, kind=int):
+    """Models often send numbers as text."""
+    if isinstance(value, str):
+        value = value.strip().lstrip("#")
+        if re.fullmatch(r"[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", value):
+            value = value.replace(",", "")  # 1,250 is 1250
+        value = value.replace(",", ".")
+    elif value is None:
+        value = 0
+    return kind(float(value))
+
+
+# Python's regex engine cannot be interrupted and holds up the whole server while it runs, and a pattern
+# such as (a+)+$ can take hours. A separate process can be stopped.
+_MATCHER = """
+import json, re, sys
+job = json.load(sys.stdin)
+rx = re.compile(job["pattern"], job["flags"])
+out = []
+if job["lines"] is not None:
+    for i, line in enumerate(job["lines"]):
+        m = rx.search(line)
+        if m:
+            out.append([i, m.start(), m.end()])
+else:
+    for m in rx.finditer(job["text"]):
+        out.append([m.start(), m.end(), m.group(0), m.groups(), m.groupdict()])
+        if len(out) >= job["limit"]:
+            break
+json.dump(out, sys.stdout)
+"""
+
+
+def _match(pattern: str, flags: int, text: str = "", lines=None, limit: int = 101, timeout: float = 5.0) -> list:
+    job = json.dumps({"pattern": pattern, "flags": int(flags), "text": text, "lines": lines, "limit": limit})
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", _MATCHER], input=job, capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"the pattern took longer than {timeout:.0f} seconds. Nested repeats such as (a+)+ cause this; write a simpler pattern") from None
+    if done.returncode != 0:
+        raise ValueError("the pattern could not be run: " + (done.stderr.strip().splitlines() or ["unknown error"])[-1])
+    return json.loads(done.stdout)
+
+
+def _compare(text_a: str, text_b: str) -> str:
+    a, b = text_a.splitlines(), text_b.splitlines()
+    long = max(text_a, text_b, key=len)
+    if len(long) <= 1000:
+        ua, ub = text_a, text_b
+    elif len(long.split()) <= 4000:
+        ua, ub = text_a.split(), text_b.split()
+    else:
+        ua, ub = a, b
+    # autojunk would ignore everything frequent, which makes the figure meaningless.
+    sm = difflib.SequenceMatcher(None, ua, ub, autojunk=False)
+    ratio = sm.ratio()
+    if a == b:
+        return f"Same lines; they differ only in line endings or trailing whitespace. Similarity {ratio:.1%}."
+    if len(a) == 1 and len(b) == 1:
+        glue = "" if len(long) <= 1000 else " "
+        parts = [
+            f"{tag}: {glue.join(ua[i1:i2])!r} → {glue.join(ub[j1:j2])!r}"
+            for tag, i1, i2, j1, j2 in sm.get_opcodes()
+            if tag != "equal"
+        ]
+        return _clip(f"Similarity {ratio:.1%}\n" + "\n".join(parts))
+    diff = list(difflib.unified_diff(a, b, "A", "B", lineterm="", n=1))
+    added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
+    removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
+    return _clip(f"Similarity {ratio:.1%}, {added} line(s) added, {removed} removed\n" + "\n".join(diff))
 
 
 class Tools:
@@ -64,6 +144,7 @@ class Tools:
         :param min_length: Ignore words shorter than this many letters.
         :return: Words with their counts, most frequent first.
         """
+        top, min_length = _num(top), _num(min_length)
         words = [w.lower() for w in re.findall(r"[^\W\d_]+(?:['’-][^\W\d_]+)*", text) if len(w) >= min_length]
         if not words:
             return "No words found."
@@ -81,22 +162,9 @@ class Tools:
         """
         if text_a == text_b:
             return "The texts are identical."
-        ratio = difflib.SequenceMatcher(None, text_a, text_b).ratio()
-        a, b = text_a.splitlines(), text_b.splitlines()
-        diff = list(difflib.unified_diff(a, b, "A", "B", lineterm="", n=1))
-        if a == b:
-            return f"Same lines; they differ only in line endings or trailing whitespace. Similarity {ratio:.1%}."
-        if len(a) == 1 and len(b) == 1:
-            sm = difflib.SequenceMatcher(None, text_a, text_b)
-            parts = [
-                f"{tag}: {text_a[i1:i2]!r} → {text_b[j1:j2]!r}"
-                for tag, i1, i2, j1, j2 in sm.get_opcodes()
-                if tag != "equal"
-            ]
-            return _clip(f"Similarity {ratio:.1%}\n" + "\n".join(parts))
-        added = sum(1 for d in diff if d.startswith("+") and not d.startswith("+++"))
-        removed = sum(1 for d in diff if d.startswith("-") and not d.startswith("---"))
-        return _clip(f"Similarity {ratio:.1%}, {added} line(s) added, {removed} removed\n" + "\n".join(diff))
+        if max(text_a.count("\n"), text_b.count("\n")) > 5000 or max(len(text_a), len(text_b)) > 400000:
+            return "Error: text too long to compare (limit 5000 lines and 400000 characters each)."
+        return await asyncio.to_thread(_compare, text_a, text_b)
 
     async def transform_lines(self, text: str, operation: str) -> str:
         """
@@ -110,8 +178,14 @@ class Tools:
         op = operation.strip().lower()
 
         def num(s):
-            m = re.search(r"-?\d+(?:[.,]\d+)?", s)
-            return float(m.group(0).replace(",", ".")) if m else float("inf")
+            m = re.search(r"-?\d+(?:[.,]\d+)*", s)
+            if not m:
+                return float("inf")
+            t = m.group(0)
+            if re.fullmatch(r"-?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", t):
+                t = t.replace(",", "")  # 1,250 is 1250
+            t = t.replace(",", ".")
+            return float(t if t.count(".") < 2 else ".".join(t.split(".")[:2]))
 
         if op == "sort":
             lines = sorted(lines, key=str.casefold)
@@ -149,21 +223,26 @@ class Tools:
         :return: The matches, or the position of the syntax error in the pattern.
         """
         try:
-            rx = re.compile(pattern, re.MULTILINE | (re.IGNORECASE if ignore_case else 0))
+            flags = re.MULTILINE | (re.IGNORECASE if _yes(ignore_case) else 0)
+            re.compile(pattern, flags)
         except re.error as e:
             return f"Error: invalid pattern at position {e.pos}: {e.msg}"
         if len(text) > 200000:
             return "Error: text too long (limit 200000 characters)."
+        try:
+            found = await asyncio.to_thread(_match, pattern, flags, text)
+        except Exception as e:
+            return f"Error: {e}."
         out = []
-        for i, m in enumerate(rx.finditer(text), 1):
+        for i, (start, end, whole, groups, named) in enumerate(found, 1):
             if i > 100:
                 out.append("[... more than 100 matches, list cut]")
                 break
-            line = f"{i}. {m.group(0)!r} at {m.start()}-{m.end()}"
-            if m.groupdict():
-                line += f" {m.groupdict()}"
-            elif m.groups():
-                line += f" groups={m.groups()}"
+            line = f"{i}. {whole!r} at {start}-{end}"
+            if named:
+                line += f" {named}"
+            elif groups:
+                line += f" groups={tuple(groups)}"
             out.append(line)
         return _clip("\n".join(out)) if out else "No matches."
 
@@ -180,7 +259,8 @@ class Tools:
             if m == "base64_encode":
                 return base64.b64encode(text.encode()).decode()
             if m == "base64_decode":
-                return _clip(base64.b64decode(text.strip() + "=" * (-len(text.strip()) % 4)).decode("utf-8", "replace"))
+                raw = re.sub(r"\s+", "", text).rstrip("=").replace("-", "+").replace("_", "/")
+                return _clip(base64.b64decode(raw + "=" * (-len(raw) % 4), validate=True).decode("utf-8", "replace"))
             if m == "url_encode":
                 return urllib.parse.quote(text, safe="")
             if m == "url_decode":

@@ -1,14 +1,16 @@
 """
 title: Calculator & Time
 author: Crimson
-version: 1.0.0
+version: 1.1.0
 description: Exact arithmetic, unit conversion and date maths, so the model never has to do them in its head. No dependencies, no network.
 """
 
 import ast
+import calendar
 import math
 import operator
-from datetime import date, datetime, timedelta
+import re
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
@@ -33,7 +35,10 @@ _FUNCS = {
     )
     if hasattr(math, name)
 }
-_FUNCS.update(abs=abs, round=round, min=min, max=max, sum=lambda *a: sum(a))
+_FUNCS.update(abs=abs, min=min, max=max, sum=lambda *a: sum(a))
+_FUNCS["comb"] = lambda n, k: math.comb(_limit(n, 10000, "comb argument"), k)
+_FUNCS["perm"] = lambda n, k=None: math.perm(_limit(n, 5000, "perm argument"), k)
+_FUNCS["round"] = lambda x, digits=None: round(x) if digits is None else round(x, _limit(digits, 300, "number of digits"))
 _FUNCS["factorial"] = lambda n: math.factorial(_limit(n, 2000, "factorial argument"))
 _CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
 
@@ -71,12 +76,26 @@ def _eval(node):
     raise ValueError(f"unsupported syntax: {ast.dump(node)[:60]}")
 
 
-def _fmt(x) -> str:
+def _fmt(x, digits: int = 15) -> str:
     if isinstance(x, float):
         if x.is_integer() and abs(x) < 1e15:
             return str(int(x))
-        return f"{x:.12g}"
+        return f"{x:.{digits}g}"
+    if isinstance(x, int) and x.bit_length() > 14000:  # Python refuses to print more than 4300 digits
+        raise ValueError(f"the result has about {int(x.bit_length() * 0.30103) + 1} digits, too many to show; use log10(...) for its size")
     return str(x)
+
+def _num(value, kind=int):
+    """Models often send numbers as text."""
+    if isinstance(value, str):
+        value = value.strip().lstrip("#")
+        if re.fullmatch(r"[+-]?[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?", value):
+            value = value.replace(",", "")  # 1,250 is 1250
+        value = value.replace(",", ".")
+    elif value is None:
+        value = 0
+    return kind(float(value))
+
 
 
 # Factor to the base unit of each kind.
@@ -101,6 +120,7 @@ _UNITS = {
     },
     "data": {
         "bit": 0.125, "b": 1, "byte": 1, "kb": 1e3, "mb": 1e6, "gb": 1e9, "tb": 1e12,
+        "kbit": 125, "mbit": 125e3, "gbit": 125e6, "tbit": 125e9,
         "kib": 1024, "mib": 1024**2, "gib": 1024**3, "tib": 1024**4,
     },
     "speed": {"m/s": 1, "km/h": 1 / 3.6, "kph": 1 / 3.6, "mph": 0.44704, "kn": 0.514444, "knot": 0.514444},
@@ -112,16 +132,36 @@ _TEMPS = {"c", "f", "k", "celsius", "fahrenheit", "kelvin"}
 
 
 def _unit_key(u: str) -> str:
-    u = u.strip().lower().replace("°", "").replace(" ", "").replace("²", "2").replace("³", "3")
+    u = str(u).strip().replace("°", "").replace(" ", "").replace("²", "2").replace("³", "3")
+    if u in ("Kb", "Mb", "Gb", "Tb"):  # small b = bit
+        return u[0].lower() + "bit"
+    u = u.lower()
+    known = {k for table in _UNITS.values() for k in table}
+    for singular in (u[:-1], u[:-2]) if u.endswith("s") and u not in known else ():
+        if singular in known:
+            return singular
     return u
 
 
-def _parse_dt(s: str) -> datetime:
-    s = s.strip()
+def _add_months(d: datetime, n: int) -> datetime:
+    """n months later, on the last day of the month when the day does not exist there."""
+    m = d.month - 1 + n
+    year, month = d.year + m // 12, m % 12 + 1
+    if not 1 <= year <= 9999:
+        raise ValueError("the year must be between 1 and 9999")
+    return d.replace(year=year, month=month, day=min(d.day, calendar.monthrange(year, month)[1]))
+
+
+def _parse_dt(s: str, tz: str = "") -> datetime:
+    """A date or time in the timezone of the valve, without tzinfo so that any two can be compared."""
+    s = str(s or "").strip()
+    zone = ZoneInfo(tz) if tz else None
     if s.lower() in ("now", "today"):
-        return datetime.now()
+        now = datetime.now(zone).replace(tzinfo=None)
+        return now if s.lower() == "now" else now.replace(hour=0, minute=0, second=0, microsecond=0)
     try:
-        return datetime.fromisoformat(s)
+        d = datetime.fromisoformat(s)
+        return d.astimezone(zone).replace(tzinfo=None) if d.tzinfo else d
     except ValueError:
         pass
     for f in ("%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M"):
@@ -145,11 +185,14 @@ class Tools:
         """
         Evaluate a maths expression exactly. Use this for ANY arithmetic instead of computing it yourself.
         Supports + - * / // % **, parentheses, pi, e, and functions such as sqrt, log, log10, sin, cos, tan,
-        factorial, comb, gcd, round, min, max. Percent example: "15% of 80" is written as "0.15 * 80".
+        factorial, comb, gcd, round, min, max. Angles are in radians: write sin(radians(30)) for 30 degrees. Percent example: "15% of 80" is written as "0.15 * 80".
 
         :param expression: The expression, for example "(1249.50 * 12) / 3 + sqrt(144)".
         :return: The result, or an error message explaining what to fix.
         """
+        expression = str(expression if expression is not None else "").strip()
+        if not expression:
+            return "Error: no expression given."
         try:
             expr = expression.replace("^", "**").replace("×", "*").replace("÷", "/")
             if len(expr) > 500:
@@ -171,6 +214,10 @@ class Tools:
         :param to_unit: Unit to convert to, for example "mi", "kg", "l", "km/h", "MB", "C".
         :return: The converted value, or the list of supported units if one is unknown.
         """
+        try:
+            value = _num(value, float)
+        except ValueError:
+            return f"Error: '{value}' is not a number."
         a, b = _unit_key(from_unit), _unit_key(to_unit)
         if a in _TEMPS and b in _TEMPS:
             a, b = a[0], b[0]
@@ -180,7 +227,8 @@ class Tools:
         for kind, table in _UNITS.items():
             if a in table and b in table:
                 out = value * table[a] / table[b]
-                return f"{_fmt(value)} {from_unit} = {_fmt(out)} {to_unit} ({kind})"
+                bits = " Mb and Gb were read as megabit and gigabit; write MB or GB for bytes." if "bit" in (a + b) and "bit" not in f"{from_unit}{to_unit}".lower() else ""
+                return f"{_fmt(value)} {from_unit} = {_fmt(out, 12)} {to_unit} ({kind}){bits}"
         known = "; ".join(f"{k}: {', '.join(t)}" for k, t in _UNITS.items())
         return f"Error: cannot convert '{from_unit}' to '{to_unit}'. Supported units — {known}; temperature: C, F, K."
 
@@ -205,32 +253,26 @@ class Tools:
         """
         Compute the exact time between two dates or datetimes.
 
-        :param start: Start date, "YYYY-MM-DD" or "YYYY-MM-DD HH:MM", or "today".
+        :param start: Start date, "YYYY-MM-DD" or "YYYY-MM-DD HH:MM", or "today" (from midnight) or "now".
         :param end: End date in the same format, or "today".
         :return: The difference in days, weeks, and years/months/days.
         """
         try:
-            a, b = _parse_dt(start), _parse_dt(end)
-        except ValueError as e:
+            a, b = _parse_dt(start, self.valves.default_timezone), _parse_dt(end, self.valves.default_timezone)
+            lo, hi = sorted((a, b))
+            # Whole months first, then the days left over.
+            months = (hi.year - lo.year) * 12 + hi.month - lo.month
+            if _add_months(lo, months) > hi:
+                months -= 1
+            days = (hi - _add_months(lo, months)).days
+        except Exception as e:
             return f"Error: {e}"
-        delta = b - a
-        lo, hi = sorted((a, b))
-        years = hi.year - lo.year
-        months = hi.month - lo.month
-        days = hi.day - lo.day
-        if days < 0:
-            months -= 1
-            prev_month_end = date(hi.year, hi.month, 1) - timedelta(days=1)
-            days += prev_month_end.day
-        if months < 0:
-            years -= 1
-            months += 12
-        sign = "-" if delta.total_seconds() < 0 else ""
-        total = abs(delta)
+        sign = "-" if b < a else ""
+        total = hi - lo
         out = (
             f"From {a:%Y-%m-%d %H:%M} ({a:%A}) to {b:%Y-%m-%d %H:%M} ({b:%A}): "
             f"{sign}{total.days} days ({sign}{total.days / 7:.1f} weeks), "
-            f"or {sign}{years} years, {months} months, {days} days"
+            f"or {sign}{months // 12} years, {months % 12} months, {days} days"
         )
         if total.seconds:
             out += f", plus {total.seconds // 3600} h {total.seconds % 3600 // 60} min"
@@ -248,15 +290,8 @@ class Tools:
         :return: The resulting date and its weekday.
         """
         try:
-            d = _parse_dt(start)
-        except ValueError as e:
-            return f"Error: {e}"
-        m = d.month - 1 + months + years * 12
-        year, month = d.year + m // 12, m % 12 + 1
-        next_month = date(year + month // 12, month % 12 + 1, 1)
-        last_day = (next_month - timedelta(days=1)).day
-        try:
-            d = d.replace(year=year, month=month, day=min(d.day, last_day)) + timedelta(days=days, weeks=weeks)
-        except (ValueError, OverflowError) as e:
+            d = _add_months(_parse_dt(start, self.valves.default_timezone), _num(months) + 12 * _num(years))
+            d += timedelta(days=_num(days), weeks=_num(weeks))
+        except Exception as e:
             return f"Error: {e}"
         return f"{d:%Y-%m-%d} ({d:%A}), ISO week {d.isocalendar().week}"
