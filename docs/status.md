@@ -12,38 +12,38 @@ Verification levels:
 
 | Extension | Version | Verified | Notes |
 |---|---|---|---|
-| Context Trim | 3.2.0 | unit, simulations | 3.1.0 is installed; 3.2.0 is not deployed yet. Server-side replay passed. Needs the built-in compaction off and the Chat History tool attached. Long real chats after 3.0 have not been reviewed. |
-| Auto Memory | 1.2.0 | unit | 1.1.0 is installed. Per-folder memory needs chats in folders. |
+| Context Trim | 3.2.0 | unit, simulations | Installed. Server-side replay passed. Needs the built-in compaction off and the Chat History tool attached. Long real chats after 3.0 have not been reviewed. |
+| Auto Memory | 1.2.0 | unit | Installed. Per-folder memory needs chats in folders. |
 | Tool Coach | 1.2.0 | unit, Qwen4 prompt harness | Installed. Only hints at tools that are enabled for the chat. |
-| Steady Vision | 1.2.1 | unit; 1.2.0 live on qwen3.6-vision | 1.2.0 is installed. Gemma and multi-image chats untested. |
-| Cache Watch | 1.1.0 | unit | 1.0.0 is installed globally. `read_tokens_per_second` should match the model (about 2000 for qwen3.6, 1800 for Qwen4). |
+| Steady Vision | 1.2.1 | unit; 1.2.0 live on qwen3.6-vision | Installed. Gemma and multi-image chats untested. |
+| Cache Watch | 1.1.0 | unit | Installed globally. `read_tokens_per_second` should match the model (about 2000 for qwen3.6, 1800 for Qwen4). |
 | Quick Answer | 1.0.0 | unit | Installed globally. |
 | Date Context | 1.0.0 | unit | |
-| Output Cleanup | 1.0.1 | unit | 1.0.0 is installed. |
+| Output Cleanup | 1.0.1 | unit | Installed. |
 | Handoff Brief | 1.0.0 | unit | |
-| Second Opinion | 1.1.0 | unit | 1.0.0 is installed. Slow when its two models are different big models, because Ollama swaps them. |
+| Second Opinion | 1.1.0 | unit | Installed. Slow when its two models are different big models, because Ollama swaps them. |
 | PC Agent (pipe) | 1.6.0 | unit, live /status | Mid-run messages need Open WebUI's Message queue setting off. |
 
 ## Tools
 
 | Tool | Version | Verified | Notes |
 |---|---|---|---|
-| Calculator & Time | 1.1.0 | unit | 1.0.0 is installed and attached to the chat models. |
-| Web Inspector | 1.1.0 | unit (local test server), live fetch and certificate | 1.0.0 is installed and attached. |
-| Web Reader | 1.1.0 | unit, live fetch | 1.0.0 is installed and attached. |
-| Chat History | 1.1.1 | unit | 1.1.0 is installed. Exact phrase ranking and snippet selection tested. Reads the archive that Context Trim writes. |
-| Memory | 1.2.0 | unit | 1.1.0 is installed and attached. |
-| Text Utilities | 1.1.0 | unit | 1.0.0 is installed and attached. |
-| Security Tools | 1.1.0 | unit, live CVE lookup | 1.0.0 is installed and attached. |
-| Notes | 1.1.0 | unit | 1.0.0 is installed. Not attached by default. |
+| Calculator & Time | 1.1.0 | unit | Installed and attached to the chat models. |
+| Web Inspector | 1.1.0 | unit (local test server), live fetch and certificate | Installed and attached. |
+| Web Reader | 1.1.0 | unit, live fetch | Installed and attached. |
+| Chat History | 1.1.1 | unit | Installed. Exact phrase ranking and snippet selection tested. Reads the archive that Context Trim writes. |
+| Memory | 1.2.0 | unit | Installed and attached. |
+| Text Utilities | 1.1.0 | unit | Installed and attached. |
+| Security Tools | 1.1.0 | unit, live CVE lookup | Installed and attached. |
+| Notes | 1.1.0 | unit | Installed. Not attached by default. |
 | Wikipedia | 1.0.0 | unit, live search | Not attached by default. |
-| Ollama Status | 1.0.1 | unit | 1.0.0 is installed. Not attached by default. Unloading is off by default. |
+| Ollama Status | 1.0.1 | unit | Installed. Not attached by default. Unloading is off by default. |
 
 ## Scripts
 
 | Script | Verified | Notes |
 |---|---|---|
-| `scripts/pc_agent_server.py` | unit (fake agent), real Claude Code against a fake model API | Runs as a user service on the agent's computer; the 2026-12-25 fixes need a restart of that service. Stuck detection, notes nudges and the failure ledger have not been seen on a real overnight run. |
+| `scripts/pc_agent_server.py` | unit (fake agent), real Claude Code against a fake model API | Runs as a user service on the agent's computer; restarted with the 2026-12-25 fixes. Stuck detection, notes nudges and the failure ledger have not been seen on a real overnight run. |
 | `scripts/upload_knowledge.py` | unit | |
 | `skills/ollama-tuning/scripts/ollama_ram_wall.py` | unit, live status check | Never unloads anything. |
 | `skills/ollama-tuning/scripts/ollama_bench.py`, `ollama_prewarm.py` | live | |
@@ -59,7 +59,7 @@ Verification levels:
 
 ## Open items
 
-- **Deployment:** the versions from the 2026-12-25 audit are in the repository but not installed: fifteen extensions, the PC Agent server, and the changed skills and knowledge files.
+- **Fixes of 2026-12-25:** installed and checked on the server, but not yet seen in a real chat or a real PC Agent task.
 - **Real use since the upgrades:** no stored chat is newer than Open WebUI 0.14.0 (installed 2026-12-08), and no chat model has been loaded on Ollama 0.40.25. Speeds, memory use and the in-app behaviour of everything installed since then are unproven.
 - **Qwen4 in Open WebUI:** Think is **not** Off on the Fast entry (seen in its settings on 2026-12-25), so it thinks. The other in-app checks in the preset have most likely never been run. The shorter correction prompt remains unverified.
 - **Think forced on:** the main Qwen3.6 and Gemma entries have Think set to On, which overrides Quick Answer and Steady Vision. It should be Default.

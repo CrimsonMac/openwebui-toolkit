@@ -37,6 +37,8 @@ Behaviour learned from the Open WebUI source code (0.13.3–0.13.5; the hooks, t
 - Change settings through the UI where possible.
 - For scripted changes, use Open WebUI's own model classes with the service stopped, after backing up `webui.db`.
 - Reading the SQLite database read-only (`?mode=ro`) is safe while it runs.
+- Changing the text of a knowledge file updates its index but not the original upload, and a later reindex reads the upload again. Change both.
+- Plain `def` hooks and tool methods are turned into `async def` when a plugin is loaded (0.14.0).
 - Re-indexing knowledge after an embedding model change needs an admin session in the UI (Admin Panel → Settings → Documents → Reindex). Files attached in older chats keep their old vectors.
 
 ## Ollama

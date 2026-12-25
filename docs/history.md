@@ -202,13 +202,13 @@ What was built:
 - **Knowledge fixed:** GenericWrite does not allow a password reset. hashcat ships `best66.rule` since version 7 and has yescrypt as mode 36100 since version 8 (checked in its repository). `rpcclient` uses port 445.
 - **Presets fixed:** the security and web presets said Think: On, which overrides the Quick Answer switch; now Default. `vision.md` said sampling values on a model win over the filter; the Open WebUI 0.14.0 source shows the filter wins, and only Think is overridden.
 - **Repository checker:** ignores `__pycache__`, so the documented test command works on a clean checkout. It now also flags comments, line breaks and any enclosing quote inside f-string expressions; compared with a real Python 3.11 on ten samples, all agreeing.
-- **Verified:** unit only. The installed copies of the changed skills and knowledge files were not updated.
+- **Verified:** unit only. The installed copies of the changed skills and knowledge files were updated the same day (see below).
 
 ## 2026-12-25: Project audit, part 2: context and memory
 
 **Commits:** `c615b48`
 
-Each defect was reproduced with a stub first and now has a regression test. Not deployed; no real model was involved.
+Each defect was reproduced with a stub first and now has a regression test. Deployed the same day (see below); no real model was involved.
 
 - **Context Trim 3.2.0:**
   - The image in the current request disappeared after one or two tool rounds, because tool messages counted toward `keep_images_in_last`. It now stays for the whole reply.
@@ -227,7 +227,7 @@ Each defect was reproduced with a stub first and now has a regression test. Not 
 
 **Commits:** `27a1f62`
 
-Each defect was reproduced first and has a regression test. Not deployed.
+Each defect was reproduced first and has a regression test. Deployed the same day (see below).
 
 - **PC Agent server:**
   - The prompt goes to stdin. Messages starting with `-` failed as unknown options, and very long ones could not be started.
@@ -247,3 +247,11 @@ Each defect was reproduced first and has a regression test. Not deployed.
 
 - Every installed extension matched the repository before this audit. Three skills are older than the repository (`ollama-tuning`, `openwebui-extension-author`, `web-app-testing`).
 - Open items that need a setting, a restart or a model rebuild are in [status.md](status.md).
+
+## 2026-12-25: Deployment of the audit fixes
+
+- **Installed:** 15 extensions, 15 skills (three of them had been out of date since before the audit) and 3 knowledge files, re-embedded with the small embedding model. The PC Agent server was restarted.
+- **How:** the full test suite passed on the server's own Python 3.12. The installer ran on a complete copy of the data first. Then, with nothing running: stop, full backup, install, compare with the repository, start. A failed step would have restored the backup.
+- **Verified:** every installed extension, skill and knowledge file equals the repository. Valves, switches, model entries and configuration are unchanged. The knowledge base holds the new text and none of the old. Health checks pass, the log shows no errors, and the installed pipe reaches the PC Agent server (`/status`, `/where`).
+- **Not verified:** a real chat and a real agent task. No chat model was loaded.
+- **For next time:** the server's own update function for a file's text keeps the original upload, and a later reindex reads that upload. Replace both.
