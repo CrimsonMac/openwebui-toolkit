@@ -156,11 +156,13 @@ def main():
     for arg in sys.argv[1:]:
         p = Path(arg)
         if p.is_dir():
-            files += [f for f in sorted(p.rglob("*.py")) if not any(part.startswith(".") or part in ("venv", "node_modules", "__pycache__") for part in f.parts)]
+            files += [f for f in sorted(p.rglob("*.py")) if not any(part.startswith(".") or part in ("venv", "node_modules", "__pycache__") for part in f.relative_to(p).parts)]
         elif p.exists():
             files.append(p)
         else:
             print(f"{arg}: not found")
+    if not files:
+        sys.exit("no Python files found, nothing was checked")
     total = 0
     for f in files:
         for line, msg in check(f):

@@ -25,7 +25,8 @@ For authorized internal tests and labs. Order of work: enumerate without credent
 
 | Finding | What it allows |
 |---|---|
-| `GenericAll` / `GenericWrite` on a user | Reset the password, or set an SPN and Kerberoast the user |
+| `GenericAll` on a user | Reset the password, set an SPN and Kerberoast the user, or add shadow credentials |
+| `GenericWrite` on a user | Set an SPN and Kerberoast the user, or add shadow credentials. It does not allow a password reset |
 | `WriteDACL` on the domain object | Grant yourself replication rights, then DCSync |
 | `ForceChangePassword` | Set a new password for that user |
 | Member of a group with `AddMember` on another group | Add yourself to the higher group |

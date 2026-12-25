@@ -188,3 +188,16 @@ What was built:
 - Auto Memory and Memory 1.1.0 rank older relevant facts ahead of unrelated recent ones, keep distinct numeric facts, recheck folder scope and invalidate corrected or deleted context. Idle updates check the visible prior text. Per-user writer locks protect concurrent saves on Linux.
 - Tool Coach 1.2.0 and PC Agent ask for evidence, constraint checks, direct answers and verification before completion. PC Agent 1.6.0 shows current actions, elapsed time, errors and queued messages. Failure hooks deliver steering and retry waits can be interrupted. Stalled continuations no longer report success.
 - Verified with the offline suite, an isolated Qwen4 run, a database rehearsal, stored content and settings checks, scratch memory readback and a live PC Agent status request after deployment. See testing.md for the slowdown and interrupted retest. Full live multi-step chat behavior remains unverified.
+
+## 2026-12-25: Project audit, part 1: skills, presets and docs
+
+- **Asked:** check that the whole project is set up correctly. Every file was reviewed, and the installed copies, the model settings and the logs were compared with the docs. No model was loaded.
+- **Skill scripts fixed** (each bug reproduced first, then covered by `tests/test_skill_scripts.py`):
+  - The CSV profiler read `1,234` as 1.234. It now reads one comma followed by exactly three digits as a thousands separator.
+  - The log summary listed out-of-memory kills, refused connections, segfaults and names such as `ValueError` as plain info, and so named the wrong first error. It also split lines that differ only in `12ms` or `5%`.
+  - The JSON diff ignored empty objects and arrays. The Python checker checked nothing for `../src` and reported success. The bash template exited 1 on `-h`. The git overview stopped early in repositories with many changed files.
+- **Skill texts fixed:** "yours" and "theirs" are swapped in a rebase; `git reset --keep` instead of `--hard` for a commit on the wrong branch; the Windows block runs in PowerShell; `EXPLAIN ANALYZE` runs the query; the SSH unit is `sshd` on many systems; the memory formula does not fit Qwen3.6, Qwen4 or Gemma 4; `--measure` misses memory-mapped weights.
+- **Knowledge fixed:** GenericWrite does not allow a password reset. hashcat ships `best66.rule` since version 7 and has yescrypt as mode 36100 since version 8 (checked in its repository). `rpcclient` uses port 445.
+- **Presets fixed:** the security and web presets said Think: On, which overrides the Quick Answer switch; now Default. `vision.md` said sampling values on a model win over the filter; the Open WebUI 0.14.0 source shows the filter wins, and only Think is overridden.
+- **Repository checker:** ignores `__pycache__`, so the documented test command works on a clean checkout. It now also flags comments, line breaks and any enclosing quote inside f-string expressions; compared with a real Python 3.11 on ten samples, all agreeing.
+- **Verified:** unit only. The installed copies of the changed skills and knowledge files were not updated.

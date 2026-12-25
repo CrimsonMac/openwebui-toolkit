@@ -23,7 +23,7 @@ run() {
 }
 
 TMP_DIR=""
-cleanup() { [ -n "$TMP_DIR" ] && rm -rf -- "$TMP_DIR"; }
+cleanup() { if [ -n "$TMP_DIR" ]; then rm -rf -- "$TMP_DIR"; fi; }
 trap cleanup EXIT
 trap 'die "interrupted"' INT TERM
 

@@ -18,10 +18,10 @@ MASKS = [
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"), "<IP>"),
     (re.compile(r"\b0x[0-9a-fA-F]+\b"), "<HEX>"),
     (re.compile(r"\b[0-9a-f]{12,}\b"), "<HASH>"),
-    (re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?![\w])"), "<N>"),
+    (re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?=(?:ns|us|µs|ms|s|m|h|[KMGT]?i?B|%)?(?!\w))"), "<N>"),
 ]
 LEVELS = [
-    ("error", re.compile(r"\b(?:FATAL|CRITICAL|ERROR|ERR|PANIC|Traceback|Exception|panic:|segfault)\b|\bfailed\b", re.I)),
+    ("error", re.compile(r"\b(?:FATAL|CRITICAL|\w*ERROR|ERR|PANIC|Traceback|\w*Exception|segfault|segmentation fault|out of memory|oom-kill\w*|killed|refused|failed)\b", re.I)),
     ("warn", re.compile(r"\b(?:WARN|WARNING|deprecated|timeout|timed out|retry(?:ing)?)\b", re.I)),
 ]
 TIME = MASKS[0][0]

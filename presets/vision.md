@@ -54,7 +54,7 @@ The problem showed on the Qwen model with chat settings. A 26B Gemma model at te
 
 ## Things to know
 
-- Parameters set under Advanced Params of a model in Open WebUI win over the filter. If temperature or presence penalty is set there, clear it or the filter cannot change it. Values from an Ollama Modelfile are overridden as intended.
+- Only Think set under Advanced Params of a model wins over the filter. The filter's temperature and presence penalty win over the values set there and over those in an Ollama Modelfile (read in the source of Open WebUI 0.14.0).
 - To keep thinking for image questions anyway, set the filter's `thinking` valve to `leave`. The filter then only adds the rules and keeps the chat's own temperature and presence penalty. Expect slow answers and, on pictures with many small details, sometimes none.
 - With thinking off, descriptions were faster but no more consistent; the consistency comes from the sampling settings and the rule.
 - The thinking test used one picture and one question on one model. The Gemma model was not tested for it.

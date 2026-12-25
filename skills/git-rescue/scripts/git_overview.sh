@@ -26,13 +26,13 @@ state=none
 echo "$state"
 
 echo; echo "== working tree =="
-git status --short | head -40
+git status --short | sed -n '1,40p'  # sed reads to the end; head would trip pipefail
 [ -z "$(git status --short)" ] && echo "clean"
 conflicts=$(git diff --name-only --diff-filter=U 2>/dev/null || true)
 [ -n "$conflicts" ] && { echo; echo "conflicted files:"; echo "$conflicts"; }
 
 echo; echo "== stashes =="
-git stash list | head -5
+git stash list | sed -n '1,5p'
 [ -z "$(git stash list)" ] && echo "none"
 
 echo; echo "== last commits =="

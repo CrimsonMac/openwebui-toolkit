@@ -6,6 +6,7 @@ Usage: profile_csv.py FILE [--delimiter ,] [--max-rows 200000] [--top 5]
 """
 import argparse
 import csv
+import re
 import statistics
 import sys
 from collections import Counter
@@ -17,8 +18,10 @@ DATE_FORMATS = ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%d/%m/%Y"
 
 def to_number(s):
     t = s.replace(" ", "")
-    if t.count(",") == 1 and "." not in t:
-        t = t.replace(",", ".")  # decimal comma
+    if "." in t and t.rfind(",") > t.rfind("."):
+        t = t.replace(".", "").replace(",", ".")  # 1.234,56
+    elif t.count(",") == 1 and "." not in t and not re.fullmatch(r"[+-]?[1-9]\d{0,2},\d{3}", t):
+        t = t.replace(",", ".")  # decimal comma; 1,234 is read as 1234
     else:
         t = t.replace(",", "")  # thousands separator
     try:

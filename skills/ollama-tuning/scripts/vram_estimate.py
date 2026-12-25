@@ -7,6 +7,8 @@
 
 Get the numbers from `ollama show MODEL --verbose` (block_count, embedding_length,
 attention.head_count, attention.head_count_kv) and the file size from `ollama list`.
+Only for models with full attention in every layer. It is far off when `ollama show --verbose` lists
+full_attention_interval, sliding_window or a list for head_count_kv.
 
 Usage:
   vram_estimate.py --file-gb 21 --layers 64 --embed 5120 --heads 40 --kv-heads 8 --ctx 32768
@@ -41,7 +43,7 @@ def main():
         if a.vram_gb:
             fit = "  fits" if total <= a.vram_gb else f"  over by {total - a.vram_gb:.1f} GB (spills to CPU, much slower)"
         print(f"{ctx:>9}  {kv:>7.2f} GB  {total:>5.1f} GB{fit}")
-    print("\nAn estimate, usually within 10-15%. Check the real figure with `ollama ps` after loading.")
+    print("\nAn estimate for models with full attention in every layer. Check the real figure with `ollama ps` after loading.")
 
 
 if __name__ == "__main__":

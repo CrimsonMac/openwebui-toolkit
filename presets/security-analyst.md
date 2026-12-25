@@ -47,7 +47,7 @@ Set these under Advanced Params of the model in Open WebUI, or in the Ollama Mod
 | top_p | 0.95 | |
 | top_k | 20 | |
 | presence_penalty | 0 | A presence penalty punishes every repeated token. Security output repeats on purpose: paths, flags, hex, table rows |
-| Reasoning (think) | on | Leave thinking on for analysis; use the Quick Answer switch for one-line lookups |
+| Think | Default | These models think by default, which is what analysis needs. Do not set it to On: that overrides the Quick Answer switch, which is there for one-line lookups |
 | Function calling | native | The default in current Open WebUI; needed for skills |
 
-For chat and writing, the model's general settings (temperature 1.0, presence penalty 1.5) remain the better choice, so keep this as a separate model entry rather than changing the base model.
+For chat and writing, the model's general settings (temperature 1.0, presence penalty 1.5) remain the better choice, so keep this as a separate model entry rather than changing the base model. On that entry the values above override the Modelfile on purpose.

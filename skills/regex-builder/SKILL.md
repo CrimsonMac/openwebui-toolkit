@@ -20,6 +20,8 @@ A regex that has not been run against examples is a guess. Always test it.
    python scripts/regex_test.py 'PATTERN' --file samples.txt
    ```
 
+   If the pattern starts with `-`, write it as `[-]`, for example `'[-]\d+'`.
+
    It prints what each sample matched, with groups, and exits 1 if any expectation fails. If you cannot run code, trace each example through the pattern by hand and show the trace.
 5. **Fix and re-test** until every example passes. Then give the answer.
 

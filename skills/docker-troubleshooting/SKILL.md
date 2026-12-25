@@ -33,7 +33,7 @@ docker compose config                 # the file as Docker understands it, with 
 - The application must listen on `0.0.0.0` inside the container, not `127.0.0.1`.
 
 **Containers cannot reach each other**
-- In Compose, use the service name as the host name and the container's port: `http://db:5432`, not `localhost` and not the published host port.
+- In Compose, use the service name as the host name and the container's port: `postgres://user:pass@db:5432/name`, not `localhost` and not the published host port.
 - `localhost` inside a container is that container itself. To reach the host, use `host.docker.internal` (on Linux add `extra_hosts: ["host.docker.internal:host-gateway"]`).
 - They must share a network. `depends_on` only orders the start; it does not wait until the service is ready. Use a healthcheck with `condition: service_healthy`.
 

@@ -12,7 +12,7 @@ By prefix:
 | `$2a$`, `$2b$`, `$2y$` | bcrypt | 3200 |
 | `$5$...` | sha256crypt | 7400 |
 | `$6$...` | sha512crypt (Linux `/etc/shadow`) | 1800 |
-| `$y$...` | yescrypt (newer Linux) | use John the Ripper |
+| `$y$...` | yescrypt (newer Linux) | 36100 (hashcat 8 or later), or John the Ripper |
 | `$apr1$...` | Apache MD5 | 1600 |
 | `$P$...`, `$H$...` | phpass (WordPress, phpBB) | 400 |
 | `$krb5tgs$23$...` | Kerberoast (TGS-REP, RC4) | 13100 |
@@ -43,7 +43,7 @@ Other common modes: 3000 LM, 5500 NetNTLMv1, 1100 domain cached credentials (DCC
 
 ```
 hashcat -m MODE -a 0 hashes.txt rockyou.txt                 # wordlist
-hashcat -m MODE -a 0 hashes.txt rockyou.txt -r rules/best64.rule   # wordlist + rules
+hashcat -m MODE -a 0 hashes.txt rockyou.txt -r rules/best66.rule   # wordlist + rules (best64.rule before hashcat 7)
 hashcat -m MODE -a 3 hashes.txt '?u?l?l?l?l?d?d?d'          # mask (brute force by pattern)
 hashcat -m MODE -a 6 hashes.txt words.txt '?d?d?d?d'        # word + mask
 hashcat -m MODE -a 7 hashes.txt '?d?d' words.txt            # mask + word
@@ -70,7 +70,7 @@ Conversion helpers turn files into crackable hashes: `zip2john`, `rar2john`, `7z
 ## Strategy
 
 1. Quick wins: a common wordlist such as rockyou, no rules.
-2. Same list with rules (`best64`, then `OneRuleToRuleThemAll` or `dive`).
+2. Same list with rules (`best66`, then `OneRuleToRuleThemAll` or `dive`).
 3. Targeted words: company name, product names, seasons and years, usernames, words from the website (`cewl URL -w words.txt`), with rules.
 4. Masks for known policies, for example capital first, digits and a symbol at the end: `?u?l?l?l?l?l?d?d?s`.
 5. Stop and consider whether the hash is worth it: bcrypt, sha512crypt, yescrypt, Argon2 and KeePass are slow by design; long random passwords will not fall.

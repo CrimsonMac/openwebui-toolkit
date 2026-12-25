@@ -15,9 +15,9 @@ for t in tests/test_*.py tests/check_repo.py; do python "$t" || break; done
 
 | File | Covers |
 |---|---|
-| `check_repo.py` | Import shape:<br>• each skill folder has `SKILL.md` with a matching name and a description, and every script it mentions exists<br>• each function and tool has its metadata header and class<br>• f-strings are 3.11-safe<br>• `prompts.json` has the fields the importer needs<br>• knowledge files have a title, sections and a sane size |
-| `test_context_trim.py` | Context Trim against a simulator of Open WebUI 0.13's calls: `inlet` and `request` on the first request, `request` on each tool round. Includes a simulated 366-request agent session at a 131k context, large skill catalogs, summary failures and Chat History snippet retrieval. |
-| `test_functions.py` | The smaller filters, actions and pipes. Checks that every filter hook skips PC Agent chats. |
+| `check_repo.py` | Import shape:<br>• each skill folder has `SKILL.md` with a matching name and a description, and every script it mentions exists<br>• each function and tool has its metadata header and class<br>• f-strings are 3.11-safe: no backslash, comment, line break or enclosing quote inside an expression<br>• `prompts.json` has the fields the importer needs<br>• knowledge files have a title, sections and a sane size |
+| `test_context_trim.py` | Context Trim against a simulator of Open WebUI 0.13's calls: `inlet` and `request` on the first request, `request` on each tool round. Includes a simulated reply of 60 tool rounds at a 40,000-token budget, large skill catalogs, summary failures and Chat History snippet retrieval. |
+| `test_functions.py` | The smaller filters, actions and pipes. Checks that every `inlet`, `request` and `outlet` skips PC Agent chats. `stream` hooks are exempt: they only read token usage. |
 | `test_memory.py` | The Memory tool and Auto Memory, which share one store. |
 | `test_coach.py` | Tool Coach hint matching, including skill IDs that differ from names. |
 | `test_pc_agent.py` | The PC Agent pipe and server, with a fake agent that prints the agent's stream-json. Covered behaviours: hang, announce-and-stop, crash, rejection, slow, blocked, mid-run messages, pause, `/stop`, stuck detection. |
@@ -25,6 +25,7 @@ for t in tests/test_*.py tests/check_repo.py; do python "$t" || break; done
 | `test_security.py` | Security tools and the knowledge uploader. |
 | `test_tools.py` | The offline tools, plus network tools against a local server. |
 | `test_calc_time.py` | Calculator & Time. |
+| `test_skill_scripts.py` | The CSV, log, JSON, Python-check, bash-template and git helper scripts bundled with skills. |
 | `test_ram_wall.py` | `ollama_ram_wall.py` against a fake cgroup folder. |
 
 ## Live checks against a real model

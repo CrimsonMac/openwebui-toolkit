@@ -29,7 +29,7 @@ You need the table and column names, what one row of each table represents, and 
 
 ## Making it fast
 
-- Look at the plan first: `EXPLAIN ANALYZE` (PostgreSQL), `EXPLAIN` (MySQL), `EXPLAIN QUERY PLAN` (SQLite).
+- Look at the plan first: `EXPLAIN ANALYZE` (PostgreSQL), `EXPLAIN` (MySQL), `EXPLAIN QUERY PLAN` (SQLite). `EXPLAIN ANALYZE` really runs the query: for `UPDATE` or `DELETE` use plain `EXPLAIN`, or wrap it in `BEGIN; ... ROLLBACK;`.
 - Index the columns in `WHERE`, `JOIN` and `ORDER BY`. A function on a column (`WHERE lower(email) = ...`, `WHERE date(ts) = ...`) prevents index use; rewrite as a range or index the expression.
 - Select only the columns needed. Filter early. Avoid a correlated subquery that runs once per row when a join does the same.
 - `LIKE '%text'` cannot use a normal index.

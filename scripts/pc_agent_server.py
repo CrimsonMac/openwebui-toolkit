@@ -7,7 +7,7 @@ tasks; the agent's text, tool calls and results stream back as JSON lines. Stand
     python scripts/pc_agent_server.py --token-file ~/.config/pc-agent/token --root ~/Documents --root ~/Projects
 
 Options worth knowing:
-  --command        how to start the agent, as one string: --command "fish -c 'lclaude $argv' --" (default: claude)
+  --command        how to start the agent, as one string: --command "fish -c 'myagent $argv' --" (default: claude)
   --root           folders the agent may work in (repeatable; default: your home folder)
   --max-mode       highest permission mode a chat may pick: read-only, edit, full (default: edit)
   --ollama-url / --model / --min-free-gb

@@ -33,7 +33,7 @@ Otherwise ask the user for the output of `git status` and `git log --oneline -10
 | Undo last commit, keep the changes | `git reset --soft HEAD~1` |
 | Undo a pushed commit | `git revert <sha>` |
 | Fix the last commit message (not pushed) | `git commit --amend` |
-| Committed on the wrong branch | `git branch right-branch` then `git reset --hard HEAD~1`, then `git switch right-branch` |
+| Committed on the wrong branch | `git branch right-branch`, then `git reset --keep HEAD~1` (keeps uncommitted changes, or refuses), then `git switch right-branch` |
 | Lost commits after reset or rebase | `git reflog`, find the sha, `git branch rescue <sha>` |
 | Deleted a branch | `git reflog` to find its last sha, `git branch name <sha>` |
 | Stuck in a rebase or merge | `git rebase --abort` or `git merge --abort` returns to before it started |
@@ -46,7 +46,7 @@ Otherwise ask the user for the output of `git status` and `git log --oneline -10
 ## Resolving conflicts
 
 1. `git status` lists the conflicted files.
-2. In each, the part between `<<<<<<<` and `=======` is yours, between `=======` and `>>>>>>>` is theirs. Edit to the wanted result and delete all three marker lines.
+2. In a merge, the part between `<<<<<<<` and `=======` is yours, and the part up to `>>>>>>>` is theirs. **In a rebase it is the other way round:** the upper part is the branch you rebase onto, the lower part is your commit. Edit to the wanted result and delete all three marker lines.
 3. `git add <file>` for each, then `git rebase --continue` or `git commit`.
 4. Run the tests before pushing. A conflict resolved textually can still be broken logically.
 

@@ -32,11 +32,11 @@ Reference for network enumeration in authorized security testing. For each port:
 | 88/tcp | Kerberos | Marks a domain controller. User enumeration, AS-REP roasting, Kerberoasting |
 | 111/tcp+udp | rpcbind | `rpcinfo -p HOST` lists RPC services such as NFS |
 | 123/udp | NTP | Time offset matters for Kerberos (must be within 5 minutes) |
-| 135/tcp | MS-RPC | Endpoint mapper; `rpcclient -U '' -N HOST` |
+| 135/tcp | MS-RPC | Endpoint mapper; `impacket-rpcdump HOST` |
 | 137-139/tcp+udp | NetBIOS | Names and shares; `nbtscan`, `enum4linux-ng` |
 | 161/udp | SNMP | Community strings `public`, `private`; `snmpwalk -v2c -c public HOST` gives users, processes, interfaces |
 | 389, 636/tcp | LDAP, LDAPS | Anonymous bind: `ldapsearch -x -H ldap://HOST -s base namingcontexts`; users and descriptions |
-| 445/tcp | SMB | Null session, shares (`smbclient -L //HOST -N`), signing required or not, OS version |
+| 445/tcp | SMB | Null session, shares (`smbclient -L //HOST -N`), users over RPC (`rpcclient -U '' -N HOST`), signing required or not, OS version |
 | 3268, 3269/tcp | Global Catalog | LDAP across the forest on a domain controller |
 
 ## Web and proxies

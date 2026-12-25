@@ -71,6 +71,8 @@ def check_skills():
             if not (entry / ref).exists():
                 bad(skill, f"mentions {ref}, which does not exist")
         for script in (entry / "scripts").glob("*") if (entry / "scripts").exists() else []:
+            if script.name == "__pycache__":
+                continue  # left behind by the tests, ignored by git
             if script.name not in text:
                 bad(script, "not mentioned in SKILL.md, so the model will never find it")
         names.append(entry.name)
@@ -78,24 +80,36 @@ def check_skills():
 
 
 def check_fstrings(path, source):
-    """Flag f-strings that need Python 3.12: a backslash or the outer quote inside {...}."""
+    """Flag f-strings that need Python 3.12: inside {...}, a backslash, a comment, a line break or an enclosing quote."""
     stack = []
+
+    def flag(tok, what):
+        bad(path, f"line {tok.start[0]}: {what} (needs Python 3.12)")
+
     try:
         for tok in tokenize.generate_tokens(io.StringIO(source).readline):
             name = tokenize.tok_name[tok.type]
             if name == "FSTRING_START":
                 quote = tok.string.lstrip("rRbBfFuU")
-                if stack and quote == stack[-1] and len(quote) == 1:
-                    bad(path, f"line {tok.start[0]}: nested f-string reuses the outer quote (needs Python 3.12)")
+                if any(quote.startswith(outer) for outer in stack):
+                    flag(tok, "nested f-string reuses an outer quote")
                 stack.append(quote)
             elif name == "FSTRING_END":
                 stack.pop()
-            elif stack and name != "FSTRING_MIDDLE":
-                outer = stack[-1]
-                if "\\" in tok.string:
-                    bad(path, f"line {tok.start[0]}: backslash inside an f-string expression (needs Python 3.12)")
-                elif name == "STRING" and len(outer) == 1 and tok.string.lstrip("rRbBuU")[:1] == outer:
-                    bad(path, f"line {tok.start[0]}: f-string expression reuses the outer quote (needs Python 3.12)")
+            elif not stack:
+                continue
+            elif name == "FSTRING_MIDDLE":
+                if len(stack) > 1 and "\\" in tok.string:
+                    flag(tok, "backslash inside a nested f-string")
+            elif name == "COMMENT":
+                flag(tok, "comment inside an f-string expression")
+            elif name in ("NL", "NEWLINE"):
+                if any(len(outer) == 1 for outer in stack):
+                    flag(tok, "line break inside a single-line f-string expression")
+            elif "\\" in tok.string:
+                flag(tok, "backslash inside an f-string expression")
+            elif name == "STRING" and any(tok.string.lstrip("rRbBuU").startswith(outer) for outer in stack):
+                flag(tok, "f-string expression reuses an outer quote")
     except tokenize.TokenError as e:
         bad(path, f"cannot tokenize: {e}")
 

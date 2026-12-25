@@ -81,10 +81,10 @@ def get(v, path):
 
 
 def leaves(v, prefix=""):
-    if isinstance(v, dict):
+    if isinstance(v, dict) and v:
         for k, x in v.items():
             yield from leaves(x, f"{prefix}.{k}" if prefix else k)
-    elif isinstance(v, list):
+    elif isinstance(v, list) and v:
         for i, x in enumerate(v):
             yield from leaves(x, f"{prefix}[{i}]")
     else:

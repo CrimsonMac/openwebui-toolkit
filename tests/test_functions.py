@@ -269,7 +269,9 @@ def test_steady_vision():
 
 
 def test_filters_leave_pc_agent_alone():
-    """PC Agent passes only the newest message to an agent on the computer: every filter hook must skip it."""
+    """PC Agent passes only the newest message to an agent on the computer: every filter hook must skip it.
+
+    stream hooks are exempt: they only read token usage and change nothing."""
     import ast
     for path in sorted((ROOT / "functions").glob("*.py")):
         tree = ast.parse(path.read_text())

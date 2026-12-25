@@ -50,7 +50,7 @@ The built-in prompt nevertheless tells the model it can use the interpreter for 
 |---|---|---|
 | temperature | 0.6 | Reading responses is precise work; the chat default of 1.0 invents more |
 | presence_penalty | 0 | Headers, paths and status lines repeat on purpose |
-| Reasoning (think) | on | Weighing two explanations for a response is where thinking pays off |
+| Think | Default | These models think by default, and weighing two explanations for a response is where thinking pays off. On would override the Quick Answer switch |
 | Function calling | native | Needed for skills and for several tool calls in one answer |
 
 The temperature and penalty values follow the security preset and were not measured separately for web work.

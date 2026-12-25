@@ -34,17 +34,19 @@ What to look for, most common first:
 8. Writable `/etc/passwd`, `/etc/shadow`, or a writable script in a root-owned service.
 9. Kernel exploit, last, and only if the kernel version is clearly affected. It can crash the host; say so.
 
-## Windows: run these and read them
+## Windows: run these in PowerShell and read them
 
 ```
 whoami /all
 systeminfo
-net user; net localgroup administrators
+net user
+net localgroup administrators
 cmdkey /list
-sc query state= all; wmic service get name,pathname,startmode
+Get-CimInstance Win32_Service | Select-Object Name,PathName,StartMode,StartName
 schtasks /query /fo LIST /v
 reg query HKLM\SOFTWARE\Policies\Microsoft\Windows\Installer /v AlwaysInstallElevated
-dir /a C:\Users\*\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\
+reg query HKCU\SOFTWARE\Policies\Microsoft\Windows\Installer /v AlwaysInstallElevated
+Get-ChildItem C:\Users\*\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\ -Force
 ```
 
 What to look for:

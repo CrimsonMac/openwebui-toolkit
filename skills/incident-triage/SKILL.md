@@ -26,7 +26,7 @@ systemctl list-units --type=service --state=running; systemctl list-timers
 crontab -l; ls -la /etc/cron.* /var/spool/cron
 find / -xdev -mtime -7 -type f -not -path '/proc/*' 2>/dev/null | head -100
 cat ~/.ssh/authorized_keys /root/.ssh/authorized_keys
-journalctl --since "3 days ago" -u ssh | grep -E "Accepted|Failed"
+journalctl --since "3 days ago" -u ssh -u sshd | grep -E "Accepted|Failed"
 ls -la /tmp /var/tmp /dev/shm
 ```
 

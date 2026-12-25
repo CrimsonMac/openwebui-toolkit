@@ -34,6 +34,8 @@ python scripts/vram_estimate.py --file-gb 21 --layers 64 --embed 5120 --heads 40
 
 Take `--layers` (block_count), `--embed` (embedding_length), `--heads` and `--kv-heads` from `ollama show MODEL --verbose`, and `--file-gb` from `ollama list`. Add `--kv-type q8_0` to see the effect of a quantized cache. The result is an estimate; confirm with `ollama ps`.
 
+The formula fits plain models only. If `ollama show MODEL --verbose` lists `full_attention_interval`, `sliding_window` or a list for `head_count_kv` (Qwen3.6, Qwen4, Gemma 4), do not use it: load the model and read `ollama ps`.
+
 ## Measure instead of guessing
 
 ```
@@ -68,6 +70,8 @@ The fix is a wall, not a watchdog: give Ollama a fixed share of RAM that the ker
    python scripts/ollama_ram_wall.py --measure MODEL      # prints "--model-mb N"
    python scripts/ollama_ram_wall.py --model-mb N         # shows the wall and whether it holds
    ```
+
+   With `use_mmap true` (Qwen4) the weights are file cache and `--measure` does not count them. Use the "in use now" total from the status output as N instead.
 
 2. Get the settings for a wall that leaves a chosen amount to the PC. This prints them and changes nothing:
 

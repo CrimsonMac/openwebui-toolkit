@@ -54,7 +54,7 @@ Verification levels:
 |---|---|
 | `qwen4.md` | Measured and tested against Ollama. In-app checks after setup (thinking, Quick Answer, a tool call, an image, Fast without thinking) were left to the owner and are unconfirmed. |
 | `vision.md` | Matches Steady Vision 1.2. |
-| `security-analyst.md` | Its temperature choice was never benchmarked: the security quiz produced no results. |
+| `security-analyst.md` | Its temperature choice was never benchmarked: the quiz ran with the chat settings only, and the comparison was not completed. |
 | `web-investigator.md` | Matches Web Inspector 1.0. |
 
 ## Open items

@@ -1,6 +1,6 @@
 # Open WebUI and Ollama internals
 
-Behaviour learned from the Open WebUI source code (0.13.3–0.13.5) and from Ollama's logs. It is easy to get wrong when writing extensions. Re-check after major upgrades.
+Behaviour learned from the Open WebUI source code (0.13.3–0.13.5; the hooks, the skill list and the precedence rules below were checked again in 0.14.0) and from Ollama's logs. It is easy to get wrong when writing extensions. Re-check after major upgrades.
 
 ## Filters and the tool loop
 
@@ -8,7 +8,7 @@ Behaviour learned from the Open WebUI source code (0.13.3–0.13.5) and from Oll
 - **What `request` receives:** the messages as `inlet` left them at the start of the reply (including any note the filter put in the system prompt), plus all the new tool messages. The loop does not keep the hook's output for the next round.
 - **Options carry over:** tool rounds reuse the first request's options, so `think=false` or sampling set in `inlet` stays on for the whole reply.
 - **Streaming:** stream chunks pass through a `stream` hook, and the last chunk carries `usage`.
-- **Precedence:** `options.think` set by a filter is moved to the request root and reaches Ollama. A model's own Advanced Params are applied after the filters, so a Think set there wins.
+- **Precedence:** `options.think` set by a filter is moved to the request root and reaches Ollama. A model's own Advanced Params are applied after the filters. A Think set there always wins, On as well as Off. Sampling values set there only fill in what is missing, so a filter's temperature or penalty wins over them.
 - **Built-in context compaction** (Admin Panel → Settings → Interface → Context Compaction):
   - It runs before any filter, also inside tool loops.
   - It triggers at a fixed token threshold (default 80000) regardless of `num_ctx`.

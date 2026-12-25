@@ -1,6 +1,6 @@
 ---
 name: web-app-testing
-description: Test a web application or API for security flaws in an authorized assessment, bug bounty or CTF - mapping, authentication, access control, injection, file handling, SSRF. Use when the user gives a URL, HTTP request or response, or source code of a web app and wants to find or confirm vulnerabilities.
+description: Test a web application or API for security flaws in an authorized assessment, bug bounty or CTF - mapping, authentication, access control, injection, file handling, SSRF. Use when the user wants to find or confirm vulnerabilities in a web app and gives a URL, HTTP request or response, or its source code.
 ---
 
 # Web application testing
